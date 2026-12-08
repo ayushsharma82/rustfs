@@ -69,21 +69,19 @@ fn parse_plain_md5_hex(etag: &str) -> Option<[u8; 16]> {
 
 struct DegradedPartMd5Writer<'a, W> {
     inner: &'a mut W,
-    hasher: md5::Md5,
+    hasher: rustfs_utils::hash::FastMd5,
 }
 
 impl<'a, W> DegradedPartMd5Writer<'a, W> {
     fn new(inner: &'a mut W) -> Self {
-        use md5::Digest as _;
         Self {
             inner,
-            hasher: md5::Md5::new(),
+            hasher: rustfs_utils::hash::FastMd5::new(),
         }
     }
 
     fn finish_digest(self) -> [u8; 16] {
-        use md5::Digest as _;
-        self.hasher.finalize().into()
+        self.hasher.finalize()
     }
 }
 
@@ -92,7 +90,6 @@ where
     W: AsyncWrite + Unpin + Send + Sync,
 {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
-        use md5::Digest as _;
         let poll = Pin::new(&mut *self.inner).poll_write(cx, buf);
         if let Poll::Ready(Ok(n)) = &poll
             && *n > 0
@@ -111,7 +108,6 @@ where
     }
 
     fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[IoSlice<'_>]) -> Poll<std::io::Result<usize>> {
-        use md5::Digest as _;
         let poll = Pin::new(&mut *self.inner).poll_write_vectored(cx, bufs);
         if let Poll::Ready(Ok(n)) = &poll
             && *n > 0
@@ -225,8 +221,8 @@ use super::core::io_primitives::{
     GetCodecStreamingReaderBuildOutcome, MetadataCacheLookup, ObjectBitrotReader, ReadRepairAdmissionSubmitter,
     ReadRepairHealSubmission, SLOW_OBJECT_READ_LOG_THRESHOLD, codec_streaming_reader_setup_fallback_reason,
     create_bitrot_readers_until_quorum_with_preference_and_frame_size, create_data_block_bitrot_readers_with_frame_size,
-    resolved_read_repair_version_id, send_read_repair_heal_request, shard_read_costs_for_disks, submit_read_repair_heal,
-    submit_read_repair_heal_with_submitter,
+    resolved_read_repair_version_id, send_read_repair_heal_request, shard_read_costs_for_disks,
+    shard_read_costs_for_local_parity, submit_read_repair_heal, submit_read_repair_heal_with_submitter,
 };
 #[cfg(test)]
 use super::core::io_primitives::{
@@ -2244,7 +2240,13 @@ impl SetDisks {
             let checksum_algo = part_checksum_algorithm(fi, part_number);
             let read_length = till_offset.saturating_sub(read_offset);
 
-            let read_costs = coding::decode::should_collect_shard_read_costs().then(|| shard_read_costs_for_disks(&disks));
+            let read_costs = if coding::decode::should_collect_shard_read_costs() {
+                Some(shard_read_costs_for_disks(&disks))
+            } else if erasure.parity_shards > 1 && coding::decode::get_lockstep_data_shards_only_with_deferred_parity_enabled() {
+                Some(shard_read_costs_for_local_parity(&disks))
+            } else {
+                None
+            };
             let sync_spec = PartReaderSetupSpec {
                 integrity: fi.parts[current_part].integrity.clone(),
                 part_number,
@@ -2560,7 +2562,6 @@ impl SetDisks {
                 && total_readable_shards == erasure.data_shards
                 && part_length <= 8 * 1024 * 1024
             {
-                use md5::{Digest as _, Md5};
                 use tokio::io::AsyncWriteExt as _;
 
                 let mut staged = Vec::with_capacity(part_length);
@@ -2578,7 +2579,7 @@ impl SetDisks {
                     )
                     .await;
                 if outcome.error.is_none() && outcome.written == part_length {
-                    let actual_digest: [u8; 16] = Md5::digest(&staged).into();
+                    let actual_digest = rustfs_utils::hash::FastMd5::digest(&staged);
                     if outcome.exact_quorum && actual_digest != expected_digest {
                         outcome.written = 0;
                         outcome.error =
@@ -2589,7 +2590,9 @@ impl SetDisks {
                     }
                 }
                 outcome
-            } else if let Some(expected_digest) = expected_part_md5 {
+            } else if let Some(expected_digest) = expected_part_md5
+                && (total_readable_shards == erasure.data_shards || missing_shards > 0)
+            {
                 let mut hashing_writer = DegradedPartMd5Writer::new(&mut *writer);
                 let mut outcome = erasure
                     .clone()
@@ -2615,9 +2618,14 @@ impl SetDisks {
                 }
                 outcome
             } else {
+                // Healthy path: surplus parity shards are expected to verify RS consistency on every
+                // stripe without per-byte MD5 hashing. If lazy local/deferred readers drop to exact
+                // quorum on stripe 0, `decode_with_stripe_handles_reopeners_and_part_md5` activates
+                // `FastMd5` from byte 0; if a healthy read unexpectedly drops to exact quorum on a
+                // later stripe, it fails closed with `InvalidData`.
                 erasure
                     .clone()
-                    .decode_with_stripe_handles_and_reopeners_with_diagnostics(
+                    .decode_with_stripe_handles_reopeners_and_part_md5(
                         writer,
                         readers,
                         part_offset,
@@ -2626,6 +2634,7 @@ impl SetDisks {
                         read_costs,
                         deferred_stripe_handles,
                         deferred_reopeners,
+                        expected_part_md5,
                     )
                     .await
             };
@@ -2957,7 +2966,15 @@ impl SetDisks {
                 }
 
                 let unattempted_data_shards = !reader_setup.data_shards_attempted(erasure.data_shards);
-                let read_costs = coding::decode::should_collect_shard_read_costs().then(|| shard_read_costs_for_disks(disks));
+                let read_costs = if coding::decode::should_collect_shard_read_costs() {
+                    Some(shard_read_costs_for_disks(disks))
+                } else if erasure.parity_shards > 1
+                    && coding::decode::get_lockstep_data_shards_only_with_deferred_parity_enabled()
+                {
+                    Some(shard_read_costs_for_local_parity(disks))
+                } else {
+                    None
+                };
                 let readers = reader_setup.readers;
                 let deferred_stripe_handles = reader_setup.deferred_stripe_handles;
                 let deferred_reopeners = reader_setup.deferred_reopeners;
@@ -3444,7 +3461,13 @@ impl SetDisks {
             bitrot_reader_init_stage: GET_STAGE_READER_TASK_BITROT_READER_INIT,
         });
         let reader_setup_stage_start = get_stage_timer_if_enabled(stage_metrics_enabled);
-        let read_costs = coding::decode::should_collect_shard_read_costs().then(|| shard_read_costs_for_disks(disks));
+        let read_costs = if coding::decode::should_collect_shard_read_costs() {
+            Some(shard_read_costs_for_disks(disks))
+        } else if erasure.parity_shards > 1 && coding::decode::get_lockstep_data_shards_only_with_deferred_parity_enabled() {
+            Some(shard_read_costs_for_local_parity(disks))
+        } else {
+            None
+        };
         let mut reader_setup = create_bitrot_readers_until_quorum_with_preference_and_frame_size(
             files,
             disks,

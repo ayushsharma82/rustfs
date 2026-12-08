@@ -128,15 +128,26 @@ fn parse_shard_locality_scheduling_mode(value: &str) -> ShardLocalitySchedulingM
 }
 
 fn get_shard_locality_scheduling_mode() -> ShardLocalitySchedulingMode {
-    if let Some(value) = rustfs_utils::get_env_opt_str(ENV_RUSTFS_SHARD_LOCALITY_SCHEDULING) {
-        return parse_shard_locality_scheduling_mode(&value);
-    }
+    fn read() -> ShardLocalitySchedulingMode {
+        if let Some(value) = rustfs_utils::get_env_opt_str(ENV_RUSTFS_SHARD_LOCALITY_SCHEDULING) {
+            return parse_shard_locality_scheduling_mode(&value);
+        }
 
-    if rustfs_utils::get_env_bool(ENV_RUSTFS_GET_SHARD_LOCALITY_PREFERENCE_ENABLE, false) {
-        return ShardLocalitySchedulingMode::On;
-    }
+        if rustfs_utils::get_env_bool(ENV_RUSTFS_GET_SHARD_LOCALITY_PREFERENCE_ENABLE, false) {
+            return ShardLocalitySchedulingMode::On;
+        }
 
-    ShardLocalitySchedulingMode::Off
+        ShardLocalitySchedulingMode::Off
+    }
+    #[cfg(test)]
+    {
+        read()
+    }
+    #[cfg(not(test))]
+    {
+        static MODE: std::sync::LazyLock<ShardLocalitySchedulingMode> = std::sync::LazyLock::new(read);
+        *MODE
+    }
 }
 
 fn get_shard_locality_preference_enabled() -> bool {
@@ -158,10 +169,21 @@ const DEFAULT_RUSTFS_GET_DECODE_STRIPE_PREFETCH_COUNT: usize = 1;
 
 /// Get the stripe prefetch count from environment variable.
 fn get_decode_stripe_prefetch_count() -> usize {
-    rustfs_utils::get_env_usize(
-        ENV_RUSTFS_GET_DECODE_STRIPE_PREFETCH_COUNT,
-        DEFAULT_RUSTFS_GET_DECODE_STRIPE_PREFETCH_COUNT,
-    )
+    fn read() -> usize {
+        rustfs_utils::get_env_usize(
+            ENV_RUSTFS_GET_DECODE_STRIPE_PREFETCH_COUNT,
+            DEFAULT_RUSTFS_GET_DECODE_STRIPE_PREFETCH_COUNT,
+        )
+    }
+    #[cfg(test)]
+    {
+        read()
+    }
+    #[cfg(not(test))]
+    {
+        static COUNT: std::sync::LazyLock<usize> = std::sync::LazyLock::new(read);
+        *COUNT
+    }
 }
 
 /// Enable overlapping bitrot verification with stripe decode.
@@ -187,32 +209,80 @@ const DEFAULT_RUSTFS_GET_LOCKSTEP_DATA_SHARDS_ONLY_ENABLE: bool = false;
 
 /// Whether the data-shards-only lockstep GET read is enabled (backlog#923).
 pub(crate) fn get_lockstep_data_shards_only_enabled() -> bool {
-    matches!(decode_read_policy(), DecodeReadPolicy::DemandBound)
-        || rustfs_utils::get_env_bool(
+    if matches!(decode_read_policy(), DecodeReadPolicy::DemandBound) {
+        return true;
+    }
+    fn read() -> bool {
+        rustfs_utils::get_env_bool(
             ENV_RUSTFS_GET_LOCKSTEP_DATA_SHARDS_ONLY_ENABLE,
             DEFAULT_RUSTFS_GET_LOCKSTEP_DATA_SHARDS_ONLY_ENABLE,
         )
+    }
+    #[cfg(test)]
+    {
+        read()
+    }
+    #[cfg(not(test))]
+    {
+        static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(read);
+        *ENABLED
+    }
 }
 
 /// Whether `DataBlocksFirst` reader setup and `with_deferred_parity_handles`
 /// should keep parity shards deferred until needed on healthy GETs.
 pub(crate) fn get_lockstep_data_shards_only_with_deferred_parity_enabled() -> bool {
-    matches!(decode_read_policy(), DecodeReadPolicy::DemandBound)
-        || rustfs_utils::get_env_bool(ENV_RUSTFS_GET_LOCKSTEP_DATA_SHARDS_ONLY_ENABLE, true)
+    if matches!(decode_read_policy(), DecodeReadPolicy::DemandBound) {
+        return true;
+    }
+    fn read() -> bool {
+        rustfs_utils::get_env_bool(ENV_RUSTFS_GET_LOCKSTEP_DATA_SHARDS_ONLY_ENABLE, true)
+    }
+    #[cfg(test)]
+    {
+        read()
+    }
+    #[cfg(not(test))]
+    {
+        static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(read);
+        *ENABLED
+    }
 }
 
 /// Whether `RUSTFS_GET_LOCKSTEP_DATA_SHARDS_ONLY_ENABLE` was explicitly enabled
 /// in the process environment.
 pub(crate) fn is_lockstep_data_shards_only_explicitly_enabled() -> bool {
-    rustfs_utils::get_env_bool(ENV_RUSTFS_GET_LOCKSTEP_DATA_SHARDS_ONLY_ENABLE, false)
+    fn read() -> bool {
+        rustfs_utils::get_env_bool(ENV_RUSTFS_GET_LOCKSTEP_DATA_SHARDS_ONLY_ENABLE, false)
+    }
+    #[cfg(test)]
+    {
+        read()
+    }
+    #[cfg(not(test))]
+    {
+        static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(read);
+        *ENABLED
+    }
 }
 
 /// Get whether bitrot-decode overlap is enabled.
 fn is_bitrot_decode_overlap_enabled() -> bool {
-    rustfs_utils::get_env_bool(
-        ENV_RUSTFS_GET_BITROT_DECODE_OVERLAP_ENABLE,
-        DEFAULT_RUSTFS_GET_BITROT_DECODE_OVERLAP_ENABLE,
-    )
+    fn read() -> bool {
+        rustfs_utils::get_env_bool(
+            ENV_RUSTFS_GET_BITROT_DECODE_OVERLAP_ENABLE,
+            DEFAULT_RUSTFS_GET_BITROT_DECODE_OVERLAP_ENABLE,
+        )
+    }
+    #[cfg(test)]
+    {
+        read()
+    }
+    #[cfg(not(test))]
+    {
+        static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(read);
+        *ENABLED
+    }
 }
 
 /// Whether the legacy decode duplex loop should prefetch the next stripe while
@@ -246,6 +316,78 @@ enum StripeFlow {
     Continue,
     /// A terminal condition was recorded in `ret_err`; the loop must stop.
     Stop,
+}
+
+/// Lazily verifies full-part MD5 when a healthy-looking decode (e.g. lazy local
+/// or deferred shard handles) drops to exact quorum (`== data_shards`) on stripe 0.
+/// Healthy RS-verified reads (`> data_shards` on every stripe) incur zero hashing.
+struct LazyExactQuorumMd5 {
+    expected: [u8; 16],
+    hasher: Option<rustfs_utils::hash::FastMd5>,
+    unhashed_exact_quorum: bool,
+}
+
+impl LazyExactQuorumMd5 {
+    fn new(expected: [u8; 16]) -> Self {
+        Self {
+            expected,
+            hasher: None,
+            unhashed_exact_quorum: false,
+        }
+    }
+
+    fn observe_stripe(
+        &mut self,
+        stripe_exact_quorum: bool,
+        already_written: usize,
+        shards: &[Option<ShardBuf>],
+        data_blocks: usize,
+        mut offset: usize,
+        length: usize,
+    ) {
+        if stripe_exact_quorum {
+            if already_written == 0 && self.hasher.is_none() {
+                self.hasher = Some(rustfs_utils::hash::FastMd5::new());
+            } else if self.hasher.is_none() {
+                self.unhashed_exact_quorum = true;
+                return;
+            }
+        }
+        let Some(hasher) = self.hasher.as_mut() else {
+            return;
+        };
+        let mut left = length;
+        for block_op in shards.iter().take(data_blocks) {
+            if left == 0 {
+                break;
+            }
+            let Some(block) = block_op.as_ref() else {
+                break;
+            };
+            if offset >= block.len() {
+                offset -= block.len();
+                continue;
+            }
+            let start = offset;
+            offset = 0;
+            let take = left.min(block.len() - start);
+            hasher.update(&block[start..start + take]);
+            left -= take;
+        }
+    }
+
+    fn verify(self, outcome_exact_quorum: bool) -> bool {
+        if !outcome_exact_quorum {
+            return true;
+        }
+        if self.unhashed_exact_quorum {
+            return false;
+        }
+        match self.hasher {
+            Some(hasher) => hasher.finalize() == self.expected,
+            None => false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -923,6 +1065,27 @@ where
         {
             for (index, handle) in handles.iter().enumerate().skip(self.data_shards) {
                 if handle.is_some() {
+                    self.engaged[index] = false;
+                }
+            }
+        } else if get_lockstep_data_shards_only_with_deferred_parity_enabled()
+            && self.erasure.parity_shards > 1
+            && !legacy_stripe_prefetch_enabled()
+        {
+            // Without per-shard integrity proofs, healthy GETs need only one parity shard
+            // (`data_shards + 1` total) to detect any silent/swapped shard corruption via
+            // Reed-Solomon consistency verification. Prefer keeping a local parity shard
+            // engaged to eliminate remote HTTP/HMAC traffic on healthy multi-node reads, and
+            // keep remaining parity shards deferred; if corruption is detected or a shard
+            // fails, `read_next_stripe`/`read_lockstep` engages the remaining deferred parity
+            // shards on demand aligned to the failing stripe for full localization.
+            let preferred_parity = (self.data_shards..self.readers.len())
+                .find(|&idx| {
+                    self.readers[idx].is_some() && matches!(self.read_costs.get(idx).copied(), Some(ShardReadCost::Local))
+                })
+                .or_else(|| (self.data_shards..self.readers.len()).find(|&idx| self.readers[idx].is_some()));
+            for (index, handle) in handles.iter().enumerate().skip(self.data_shards) {
+                if handle.is_some() && Some(index) != preferred_parity {
                     self.engaged[index] = false;
                 }
             }
@@ -1663,7 +1826,8 @@ where
         loop {
             let success_now = shards.iter().filter(|shard| shard.is_some()).count();
             let data_shard_missing = shards.iter().take(data_shards).any(|shard| shard.is_none());
-            if !data_shard_missing || success_now >= reconstruction_quorum {
+            let need_verification_parity = self.integrity.is_none() && success_now < reconstruction_quorum;
+            if (!data_shard_missing && !need_verification_parity) || success_now >= reconstruction_quorum {
                 break;
             }
             let deferred_parity = (data_shards..num_readers).find(|&i| self.readers[i].is_some() && !self.engaged[i]);
@@ -2216,6 +2380,65 @@ where
             }
         }
     }
+
+    async fn engage_remaining_deferred_parity_for_stripe(
+        &mut self,
+        shards: &mut [Option<ShardBuf>],
+        errs: &mut [Option<Error>],
+        shard_len: usize,
+    ) -> bool {
+        let current_stripe = self.stripe_index.saturating_sub(1);
+        let mut engaged_extra = false;
+        for idx in self.data_shards..self.readers.len() {
+            if self.readers[idx].is_some() && !self.engaged[idx] && self.try_engage_parity(idx, current_stripe) {
+                let read_cost = self.read_costs.get(idx).copied().unwrap_or(ShardReadCost::Unknown);
+                let recycled_buf = Some(self.buffers.take(idx, shard_len));
+                let (i, _cost, result, _should_retire) = read_shard(
+                    idx,
+                    read_cost,
+                    &mut self.readers[idx],
+                    recycled_buf,
+                    shard_len,
+                    self.data_shards,
+                    self.read_timeout,
+                    self.metrics_path,
+                )
+                .await;
+                match result {
+                    Ok(buf) => {
+                        if let Some(slot) = shards.get_mut(i) {
+                            *slot = Some(buf);
+                        }
+                        engaged_extra = true;
+                    }
+                    Err(err) => {
+                        if let Some(slot) = errs.get_mut(i) {
+                            *slot = Some(err);
+                        }
+                        self.readers[i] = None;
+                        if let Some(reopener) = self.deferred_reopeners.get_mut(i) {
+                            *reopener = None;
+                        }
+                    }
+                }
+            }
+        }
+        engaged_extra
+    }
+
+    fn retire_corrupt_shards(&mut self, bad_indices: &[usize]) {
+        for &idx in bad_indices {
+            if idx < self.readers.len() {
+                self.readers[idx] = None;
+            }
+            if let Some(reopener) = self.deferred_reopeners.get_mut(idx) {
+                *reopener = None;
+            }
+            if let Some(hedged) = self.hedged_readers.get_mut(idx) {
+                *hedged = false;
+            }
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -2251,11 +2474,29 @@ where
             {
                 let shard_len = state.shards_mut().iter().flatten().map(ShardBuf::len).max().unwrap_or(0);
                 if shard_len > 0 {
-                    match self.erasure.verify_and_localize_corrupt_shard_buffers_with_budget(
+                    let mut localize_result = self.erasure.verify_and_localize_corrupt_shard_buffers_with_budget(
                         state.shards_mut(),
                         shard_len,
                         super::erasure::MAX_LOCALIZE_CANDIDATES_FOREGROUND,
-                    ) {
+                    );
+                    if localize_result.is_err() {
+                        // A single verification parity shard detected an inconsistency, but
+                        // localizing which shard is corrupt requires `>= data_shards + 2`
+                        // shards. Engage all remaining deferred parity shards aligned to this
+                        // stripe and re-run localization with the full available shard set.
+                        let (shards, errors) = state.parts_mut();
+                        if self
+                            .engage_remaining_deferred_parity_for_stripe(shards, errors, shard_len)
+                            .await
+                        {
+                            localize_result = self.erasure.verify_and_localize_corrupt_shard_buffers_with_budget(
+                                state.shards_mut(),
+                                shard_len,
+                                super::erasure::MAX_LOCALIZE_CANDIDATES_FOREGROUND,
+                            );
+                        }
+                    }
+                    match localize_result {
                         Ok(bad_indices) => {
                             if !bad_indices.is_empty() {
                                 let (_, errors) = state.parts_mut();
@@ -2263,16 +2504,8 @@ where
                                     if idx < errors.len() {
                                         errors[idx] = Some(Error::FileCorrupt);
                                     }
-                                    if idx < self.readers.len() {
-                                        self.readers[idx] = None;
-                                    }
-                                    if let Some(reopener) = self.deferred_reopeners.get_mut(idx) {
-                                        *reopener = None;
-                                    }
-                                    if let Some(hedged) = self.hedged_readers.get_mut(idx) {
-                                        *hedged = false;
-                                    }
                                 }
+                                self.retire_corrupt_shards(&bad_indices);
                                 if let Some(evidence) = &self.repair_evidence {
                                     evidence.observe(&[Some(Error::FileCorrupt)]);
                                 }
@@ -2517,7 +2750,7 @@ impl Erasure {
         R: crate::erasure::coding::ShardSource,
     {
         let outcome = self
-            .decode_inner(writer, readers, offset, length, total_length, None, Vec::new(), Vec::new())
+            .decode_inner(writer, readers, offset, length, total_length, None, Vec::new(), Vec::new(), None)
             .await;
         (outcome.written, outcome.error)
     }
@@ -2537,7 +2770,17 @@ impl Erasure {
         R: crate::erasure::coding::ShardSource,
     {
         let outcome = self
-            .decode_inner(writer, readers, offset, length, total_length, Some(read_costs), Vec::new(), Vec::new())
+            .decode_inner(
+                writer,
+                readers,
+                offset,
+                length,
+                total_length,
+                Some(read_costs),
+                Vec::new(),
+                Vec::new(),
+                None,
+            )
             .await;
         (outcome.written, outcome.error)
     }
@@ -2606,6 +2849,7 @@ impl Erasure {
                 read_costs,
                 deferred_handles,
                 deferred_reopeners,
+                None,
             )
             .await;
         (outcome.written, outcome.error)
@@ -2636,6 +2880,43 @@ impl Erasure {
             read_costs,
             deferred_handles,
             deferred_reopeners,
+            None,
+        )
+        .await
+    }
+
+    /// Decode entry point that skips per-byte MD5 hashing on healthy RS-verified
+    /// reads (`> data_shards` on every stripe), lazily activates `FastMd5` on
+    /// stripe 0 whenever lazy local/deferred readers drop to exact quorum
+    /// (`== data_shards`), and fails closed if a healthy read unexpectedly loses
+    /// parity mid-stream on a subsequent stripe.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn decode_with_stripe_handles_reopeners_and_part_md5<W, R>(
+        &self,
+        writer: &mut W,
+        readers: Vec<Option<BitrotReader<R>>>,
+        offset: usize,
+        length: usize,
+        total_length: usize,
+        read_costs: Option<Vec<ShardReadCost>>,
+        deferred_handles: Vec<Option<DeferredReaderStripeHandle>>,
+        deferred_reopeners: Vec<Option<DeferredReaderReopener<R>>>,
+        expected_part_md5: Option<[u8; 16]>,
+    ) -> DecodeOutcome
+    where
+        W: AsyncWrite + Send + Sync + Unpin,
+        R: crate::erasure::coding::ShardSource,
+    {
+        self.decode_inner(
+            writer,
+            readers,
+            offset,
+            length,
+            total_length,
+            read_costs,
+            deferred_handles,
+            deferred_reopeners,
+            expected_part_md5,
         )
         .await
     }
@@ -2908,7 +3189,7 @@ impl Erasure {
             .emit_decoded_stripe(
                 writer,
                 &mut shards,
-                &errs,
+                &mut errs,
                 output_offset,
                 length,
                 &mut written,
@@ -2918,6 +3199,8 @@ impl Erasure {
                 require_surplus_source,
                 integrity.as_ref(),
                 0,
+                Some(&mut reader),
+                None,
             )
             .await;
         if matches!(flow, StripeFlow::Continue) {
@@ -2947,11 +3230,11 @@ impl Erasure {
     /// caller owns that, because under prefetch the buffers must not return to
     /// the pool until the overlapping next-stripe read has claimed its own.
     #[allow(clippy::too_many_arguments)]
-    async fn emit_decoded_stripe<W>(
+    async fn emit_decoded_stripe<W, R>(
         &self,
         writer: &mut W,
         shards: &mut [Option<ShardBuf>],
-        errs: &[Option<Error>],
+        errs: &mut [Option<Error>],
         block_offset: usize,
         block_length: usize,
         written: &mut usize,
@@ -2961,9 +3244,12 @@ impl Erasure {
         require_surplus_source: bool,
         integrity: Option<&std::sync::Arc<crate::io_support::shard_integrity::PartProofReader>>,
         request_offset: usize,
+        mut parity_fallback: Option<&mut ParallelReader<R>>,
+        lazy_md5: Option<&mut LazyExactQuorumMd5>,
     ) -> StripeFlow
     where
         W: AsyncWrite + Send + Sync + Unpin,
+        R: crate::erasure::coding::ShardSource,
     {
         repair.observe(errs);
         if ret_err.is_none()
@@ -3015,13 +3301,29 @@ impl Erasure {
         };
         let decode_result = if proof.is_none() && self.parity_shards > 0 && available_shards > self.data_shards {
             let stripe_shard_len = shards.iter().flatten().map(ShardBuf::len).max().unwrap_or(0);
-            match self.verify_and_localize_corrupt_shard_buffers_with_budget(
+            let mut localize_result = self.verify_and_localize_corrupt_shard_buffers_with_budget(
                 shards,
                 stripe_shard_len,
                 super::erasure::MAX_LOCALIZE_CANDIDATES_FOREGROUND,
-            ) {
+            );
+            if localize_result.is_err()
+                && let Some(fallback_reader) = parity_fallback.as_deref_mut()
+                && fallback_reader
+                    .engage_remaining_deferred_parity_for_stripe(shards, errs, stripe_shard_len)
+                    .await
+            {
+                localize_result = self.verify_and_localize_corrupt_shard_buffers_with_budget(
+                    shards,
+                    stripe_shard_len,
+                    super::erasure::MAX_LOCALIZE_CANDIDATES_FOREGROUND,
+                );
+            }
+            match localize_result {
                 Ok(bad_indices) => {
                     if !bad_indices.is_empty() {
+                        if let Some(fallback_reader) = parity_fallback {
+                            fallback_reader.retire_corrupt_shards(&bad_indices);
+                        }
                         repair.observe(&[Some(Error::FileCorrupt)]);
                         Ok(true)
                     } else if require_surplus_source {
@@ -3061,6 +3363,16 @@ impl Erasure {
         {
             *ret_err = Some(error);
             return StripeFlow::Stop;
+        }
+        if let Some(md5_guard) = lazy_md5 {
+            md5_guard.observe_stripe(
+                available_shards == self.data_shards,
+                *written,
+                shards,
+                self.data_shards,
+                block_offset,
+                block_length,
+            );
         }
         let emit_stage_start = get_stage_timer_if_enabled(stage_metrics_enabled);
         let n = match write_data_blocks(writer, shards, self.data_shards, block_offset, block_length).await {
@@ -3112,6 +3424,7 @@ impl Erasure {
         read_costs: Option<Vec<ShardReadCost>>,
         deferred_handles: Vec<Option<DeferredReaderStripeHandle>>,
         deferred_reopeners: Vec<Option<DeferredReaderReopener<R>>>,
+        expected_part_md5: Option<[u8; 16]>,
     ) -> DecodeOutcome
     where
         W: AsyncWrite + Send + Sync + Unpin,
@@ -3204,6 +3517,7 @@ impl Erasure {
         };
 
         let mut exact_quorum = false;
+        let mut lazy_md5 = expected_part_md5.map(LazyExactQuorumMd5::new);
         if legacy_stripe_prefetch_enabled() {
             // Depth-1 stripe prefetch (backlog#930 HP-9 step 2): while the current
             // stripe is reconstructed and emitted, the next stripe's shard reads
@@ -3243,7 +3557,7 @@ impl Erasure {
 
                 for idx in 0..blocks.len() {
                     let (block_offset, block_length) = blocks[idx];
-                    let Some((mut shards, errs)) = current.take() else {
+                    let Some((mut shards, mut errs)) = current.take() else {
                         break;
                     };
                     exact_quorum |= shards.iter().filter(|shard| shard.is_some()).count() == self.data_shards;
@@ -3279,10 +3593,10 @@ impl Erasure {
                         // drop is what cancels the still-in-flight prefetch read.
                         let (flow, next): (Option<StripeFlow>, Option<StripeReadOutput>) = {
                             let read_fut = read_stripe_timed(&mut reader, stage_metrics_enabled);
-                            let emit_fut = self.emit_decoded_stripe(
+                            let emit_fut = self.emit_decoded_stripe::<_, R>(
                                 writer,
                                 &mut shards,
-                                &errs,
+                                &mut errs,
                                 block_offset,
                                 block_length,
                                 &mut written,
@@ -3292,6 +3606,8 @@ impl Erasure {
                                 require_surplus_source,
                                 integrity.as_ref(),
                                 offset,
+                                None,
+                                lazy_md5.as_mut(),
                             );
                             tokio::pin!(read_fut);
                             tokio::pin!(emit_fut);
@@ -3330,10 +3646,10 @@ impl Erasure {
                     } else {
                         // Final stripe: nothing left to prefetch.
                         match self
-                            .emit_decoded_stripe(
+                            .emit_decoded_stripe::<_, R>(
                                 writer,
                                 &mut shards,
-                                &errs,
+                                &mut errs,
                                 block_offset,
                                 block_length,
                                 &mut written,
@@ -3343,6 +3659,8 @@ impl Erasure {
                                 require_surplus_source,
                                 integrity.as_ref(),
                                 offset,
+                                None,
+                                lazy_md5.as_mut(),
                             )
                             .await
                         {
@@ -3365,7 +3683,7 @@ impl Erasure {
 
                 let stage_metrics_enabled = rustfs_io_metrics::get_stage_metrics_enabled();
                 let stripe_read_stage_start = get_stage_timer_if_enabled(stage_metrics_enabled);
-                let (mut shards, errs) = reader.read().await;
+                let (mut shards, mut errs) = reader.read().await;
                 exact_quorum |= shards.iter().filter(|shard| shard.is_some()).count() == self.data_shards;
                 record_get_stage_duration_if_enabled(
                     GET_OBJECT_PATH_LEGACY_DUPLEX,
@@ -3377,7 +3695,7 @@ impl Erasure {
                     .emit_decoded_stripe(
                         writer,
                         &mut shards,
-                        &errs,
+                        &mut errs,
                         block_offset,
                         block_length,
                         &mut written,
@@ -3387,6 +3705,8 @@ impl Erasure {
                         require_surplus_source,
                         integrity.as_ref(),
                         offset,
+                        Some(&mut reader),
+                        lazy_md5.as_mut(),
                     )
                     .await
                 {
@@ -3400,6 +3720,14 @@ impl Erasure {
 
         if ret_err.is_none() && written < length {
             ret_err = Some(Error::LessData.into());
+        }
+        if ret_err.is_none()
+            && written == length
+            && let Some(md5_guard) = lazy_md5
+            && !md5_guard.verify(exact_quorum)
+        {
+            ret_err = Some(io::Error::new(ErrorKind::InvalidData, "inconsistent read source shards"));
+            written = 0;
         }
 
         DecodeOutcome {
