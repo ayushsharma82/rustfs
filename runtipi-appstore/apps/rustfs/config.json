@@ -1,0 +1,59 @@
+{
+  "name": "RustFS",
+  "id": "rustfs",
+  "available": true,
+  "exposable": true,
+  "dynamic_config": true,
+  "port": 9001,
+  "categories": ["data", "utilities", "development"],
+  "description": "RustFS is a high-performance, distributed, S3-compatible object storage system written in Rust and licensed under Apache 2.0. Built for data lakes, AI/ML, and self-hosted object storage workloads, it includes an integrated web console, IAM/policies, bucket lifecycle management, versioning, and Object Lock.",
+  "short_desc": "High-performance, S3-compatible object storage built in Rust.",
+  "author": "RustFS Team",
+  "source": "https://github.com/rustfs/rustfs",
+  "website": "https://rustfs.com",
+  "tipi_version": 1,
+  "version": "1.0.7",
+  "supported_architectures": ["arm64", "amd64"],
+  "min_tipi_version": "4.7.0",
+  "created_at": 1796724866705,
+  "updated_at": 1796724866705,
+  "form_fields": [
+    {
+      "type": "text",
+      "label": "Root Access Key",
+      "hint": "Minimum 3 characters. Used as the S3 access key and web console username.",
+      "placeholder": "rustfsadmin",
+      "default": "rustfsadmin",
+      "min": 3,
+      "required": true,
+      "env_variable": "RUSTFS_ACCESS_KEY"
+    },
+    {
+      "type": "password",
+      "label": "Root Secret Key",
+      "hint": "Minimum 8 characters. Used as the S3 secret key and web console password.",
+      "min": 8,
+      "required": true,
+      "env_variable": "RUSTFS_SECRET_KEY"
+    },
+    {
+      "type": "number",
+      "label": "S3 API Port",
+      "hint": "Host port mapped to the RustFS S3 API endpoint (container port 9000).",
+      "default": 9000,
+      "min": 1,
+      "max": 65535,
+      "required": false,
+      "env_variable": "RUSTFS_S3_PORT"
+    },
+    {
+      "type": "text",
+      "label": "Default Region",
+      "hint": "Default S3 region identifier (e.g. us-east-1).",
+      "placeholder": "us-east-1",
+      "default": "us-east-1",
+      "required": false,
+      "env_variable": "RUSTFS_REGION"
+    }
+  ]
+}
