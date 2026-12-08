@@ -77,6 +77,7 @@ use aws_sdk_s3::operation::head_object::{HeadObjectError, HeadObjectOutput};
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{CompletedPart, ObjectLockLegalHoldStatus, ObjectLockRetentionMode, Tag, Tagging};
 use aws_smithy_types::body::SdkBody;
+use futures::FutureExt as _;
 use futures::future::join_all;
 use futures::stream::StreamExt;
 use http::HeaderMap;
@@ -2600,265 +2601,405 @@ pub(crate) async fn replicate_delete_attempt<S: ReplicationStorage>(
     storage: Arc<S>,
     mut retry_lock: bool,
 ) -> DeleteReplicationAttempt {
-    if dobj.delete_object.force_delete {
-        return DeleteReplicationAttempt::from_finished(replicate_force_delete_to_targets(dobj, storage).await);
-    }
-
-    let bucket = dobj.bucket.clone();
-    let version_id = if let Some(version_id) = &dobj.delete_object.delete_marker_version_id {
-        Some(version_id.to_owned())
-    } else {
-        dobj.delete_object.version_id
-    };
-
-    let notify_untracked = || {
-        send_local_event(EventArgs {
-            bucket_incarnation_id: dobj.notification_bucket_incarnation,
-            event_name: EventName::ObjectReplicationNotTracked.to_string(),
-            bucket_name: bucket.clone(),
-            object: ObjectInfo {
-                bucket: bucket.clone(),
-                name: dobj.delete_object.object_name.clone(),
-                version_id,
-                delete_marker: dobj.delete_object.delete_marker,
-                ..Default::default()
-            },
-            user_agent: "Internal: [Replication]".to_string(),
-            ..Default::default()
-        });
-    };
-
-    let dsc = match parse_replicate_decision(
-        &bucket,
-        dobj.delete_object
-            .replication_state
-            .as_ref()
-            .map(|v| v.replicate_decision_str.as_str())
-            .unwrap_or_default(),
-    ) {
-        Ok(dsc) => dsc,
-        Err(err) => {
-            debug!(
-                event = EVENT_REPLICATION_DELETE_SKIPPED,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                bucket = %bucket,
-                arn = %dobj.target_arn,
-                error = %err,
-                reason = "replicate_decision_parse_failed",
-                "Failed to parse replicate decision"
-            );
-            notify_untracked();
-            return DeleteReplicationAttempt::Unfinished;
+    async move {
+        if dobj.delete_object.force_delete {
+            return DeleteReplicationAttempt::from_finished(replicate_force_delete_to_targets(dobj, storage).await);
         }
-    };
-    let target_arns = dobj.admitted_target_arns();
-    if !dsc.replicate_any() && target_arns.is_empty() {
-        // Batch expiry can return an empty state after removing the source.
-        // It owes no remote work or local writeback. Persisted target admission
-        // must still be honored even when the live configuration is gone.
-        return DeleteReplicationAttempt::Completed;
-    }
 
-    let delete_lock_key = replication_lock_key(
-        &dobj.delete_object.object_name,
-        dobj.delete_object
-            .delete_marker_version_id
-            .filter(|vid| !vid.is_nil())
-            .or(dobj.delete_object.version_id),
-    );
-    let mut lock_timeout = ReplicationLockTiming::acquire_timeout();
-    let _lock_guard = loop {
-        if dobj.delete_object.delete_marker
-            && let Some(delete_marker_version_id) = dobj.delete_object.delete_marker_version_id
-        {
-            let source_marker_state =
-                read_source_delete_marker(&*storage, &bucket, &dobj.delete_object.object_name, delete_marker_version_id).await;
+        let bucket = dobj.bucket.clone();
+        let version_id = if let Some(version_id) = &dobj.delete_object.delete_marker_version_id {
+            Some(version_id.to_owned())
+        } else {
+            dobj.delete_object.version_id
+        };
 
-            match source_marker_state {
-                Ok(info) if info.delete_marker && info.version_id == Some(delete_marker_version_id) => {}
-                Ok(_) => {
-                    debug!(
-                        event = EVENT_REPLICATION_DELETE_SKIPPED,
-                        component = LOG_COMPONENT_ECSTORE,
-                        subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                        bucket,
-                        object = dobj.delete_object.object_name,
-                        version_id = %delete_marker_version_id,
-                        reason = "source_not_delete_marker",
-                        "Skipping stale delete-marker replication"
-                    );
-                    return DeleteReplicationAttempt::Completed;
+        let notify_untracked = || {
+            send_local_event(EventArgs {
+                bucket_incarnation_id: dobj.notification_bucket_incarnation,
+                event_name: EventName::ObjectReplicationNotTracked.to_string(),
+                bucket_name: bucket.clone(),
+                object: ObjectInfo {
+                    bucket: bucket.clone(),
+                    name: dobj.delete_object.object_name.clone(),
+                    version_id,
+                    delete_marker: dobj.delete_object.delete_marker,
+                    ..Default::default()
+                },
+                user_agent: "Internal: [Replication]".to_string(),
+                ..Default::default()
+            });
+        };
+
+        let dsc = match parse_replicate_decision(
+            &bucket,
+            dobj.delete_object
+                .replication_state
+                .as_ref()
+                .map(|v| v.replicate_decision_str.as_str())
+                .unwrap_or_default(),
+        ) {
+            Ok(dsc) => dsc,
+            Err(err) => {
+                debug!(
+                    event = EVENT_REPLICATION_DELETE_SKIPPED,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                    bucket = %bucket,
+                    arn = %dobj.target_arn,
+                    error = %err,
+                    reason = "replicate_decision_parse_failed",
+                    "Failed to parse replicate decision"
+                );
+                notify_untracked();
+                return DeleteReplicationAttempt::Unfinished;
+            }
+        };
+        let target_arns = dobj.admitted_target_arns();
+        if !dsc.replicate_any() && target_arns.is_empty() {
+            // Batch expiry can return an empty state after removing the source.
+            // It owes no remote work or local writeback. Persisted target admission
+            // must still be honored even when the live configuration is gone.
+            return DeleteReplicationAttempt::Completed;
+        }
+
+        let delete_lock_key = replication_lock_key(
+            &dobj.delete_object.object_name,
+            dobj.delete_object
+                .delete_marker_version_id
+                .filter(|vid| !vid.is_nil())
+                .or(dobj.delete_object.version_id),
+        );
+        let mut lock_timeout = ReplicationLockTiming::acquire_timeout();
+        let _lock_guard = loop {
+            if dobj.delete_object.delete_marker
+                && let Some(delete_marker_version_id) = dobj.delete_object.delete_marker_version_id
+            {
+                let source_marker_state =
+                    read_source_delete_marker(&*storage, &bucket, &dobj.delete_object.object_name, delete_marker_version_id)
+                        .await;
+
+                match source_marker_state {
+                    Ok(info) if info.delete_marker && info.version_id == Some(delete_marker_version_id) => {}
+                    Ok(_) => {
+                        debug!(
+                            event = EVENT_REPLICATION_DELETE_SKIPPED,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                            bucket,
+                            object = dobj.delete_object.object_name,
+                            version_id = %delete_marker_version_id,
+                            reason = "source_not_delete_marker",
+                            "Skipping stale delete-marker replication"
+                        );
+                        return DeleteReplicationAttempt::Completed;
+                    }
+                    Err(err) if is_err_object_not_found(&err) || is_err_version_not_found(&err) => {
+                        debug!(
+                            event = EVENT_REPLICATION_DELETE_SKIPPED,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                            bucket,
+                            object = dobj.delete_object.object_name,
+                            version_id = %delete_marker_version_id,
+                            reason = "source_version_missing",
+                            "Skipping stale delete-marker replication"
+                        );
+                        // The marker is gone at the source, but a replica of it may
+                        // already exist on the targets (a live race, or an MRF
+                        // purge-intent replay landing here on purpose). Purge instead
+                        // of just skipping; the result decides whether an MRF replay
+                        // may acknowledge the entry.
+                        return DeleteReplicationAttempt::from_finished(
+                            purge_stale_delete_marker_targets(&bucket, dobj, &dsc).await,
+                        );
+                    }
+                    Err(err) => {
+                        // A transient source error (lock timeout, IO error) must not
+                        // fall through to the marker-creation send below: that DELETE
+                        // omits the versionId, so every such retry lets a generic S3
+                        // target mint one more delete marker (rustfs#6823). Fail the
+                        // entry without touching the target; the MRF replay / heal
+                        // scanner retries once the source is readable again.
+                        warn!(
+                            event = EVENT_REPLICATION_DELETE_SKIPPED,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                            bucket,
+                            object = dobj.delete_object.object_name,
+                            version_id = %delete_marker_version_id,
+                            error = %err,
+                            reason = "source_state_verification_failed",
+                            "Failed to verify source delete-marker state before replication"
+                        );
+                        notify_untracked();
+                        return DeleteReplicationAttempt::SourceDeferred;
+                    }
                 }
-                Err(err) if is_err_object_not_found(&err) || is_err_version_not_found(&err) => {
-                    debug!(
-                        event = EVENT_REPLICATION_DELETE_SKIPPED,
-                        component = LOG_COMPONENT_ECSTORE,
-                        subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                        bucket,
-                        object = dobj.delete_object.object_name,
-                        version_id = %delete_marker_version_id,
-                        reason = "source_version_missing",
-                        "Skipping stale delete-marker replication"
-                    );
-                    // The marker is gone at the source, but a replica of it may
-                    // already exist on the targets (a live race, or an MRF
-                    // purge-intent replay landing here on purpose). Purge instead
-                    // of just skipping; the result decides whether an MRF replay
-                    // may acknowledge the entry.
-                    return DeleteReplicationAttempt::from_finished(purge_stale_delete_marker_targets(&bucket, dobj, &dsc).await);
+            }
+
+            let acquired = match storage.new_ns_lock(&bucket, &delete_lock_key).await {
+                Ok(lock) => lock
+                    .get_write_lock_quiet(lock_timeout)
+                    .await
+                    .map_err(|error| (Error::from(error), "write_lock_unavailable")),
+                Err(error) => Err((error, "ns_lock_unavailable")),
+            };
+            match acquired {
+                Ok(guard) => break guard,
+                Err(_) if std::mem::take(&mut retry_lock) => {
+                    // Revalidate the marker before the retry. It may disappear while
+                    // another operation holds the lock. Keep the second lock wait
+                    // short so a busy key cannot occupy a worker for two full waits.
+                    lock_timeout = lock_timeout.min(TokioDuration::from_millis(500));
+                    tokio::time::sleep(TokioDuration::from_millis(250)).await;
                 }
-                Err(err) => {
-                    // A transient source error (lock timeout, IO error) must not
-                    // fall through to the marker-creation send below: that DELETE
-                    // omits the versionId, so every such retry lets a generic S3
-                    // target mint one more delete marker (rustfs#6823). Fail the
-                    // entry without touching the target; the MRF replay / heal
-                    // scanner retries once the source is readable again.
+                Err((error, reason)) => {
                     warn!(
                         event = EVENT_REPLICATION_DELETE_SKIPPED,
                         component = LOG_COMPONENT_ECSTORE,
                         subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                        bucket,
-                        object = dobj.delete_object.object_name,
-                        version_id = %delete_marker_version_id,
-                        error = %err,
-                        reason = "source_state_verification_failed",
-                        "Failed to verify source delete-marker state before replication"
+                        bucket = %bucket,
+                        object = %dobj.delete_object.object_name,
+                        error = %error,
+                        reason,
+                        "Skipping replication delete"
                     );
                     notify_untracked();
                     return DeleteReplicationAttempt::SourceDeferred;
                 }
             }
-        }
-
-        let acquired = match storage.new_ns_lock(&bucket, &delete_lock_key).await {
-            Ok(lock) => lock
-                .get_write_lock_quiet(lock_timeout)
-                .await
-                .map_err(|error| (Error::from(error), "write_lock_unavailable")),
-            Err(error) => Err((error, "ns_lock_unavailable")),
         };
-        match acquired {
-            Ok(guard) => break guard,
-            Err(_) if std::mem::take(&mut retry_lock) => {
-                // Revalidate the marker before the retry. It may disappear while
-                // another operation holds the lock. Keep the second lock wait
-                // short so a busy key cannot occupy a worker for two full waits.
-                lock_timeout = lock_timeout.min(TokioDuration::from_millis(500));
-                tokio::time::sleep(TokioDuration::from_millis(250)).await;
+
+        // Initialize replicated infos
+        let mut rinfos = ReplicatedInfos {
+            replication_timestamp: Some(OffsetDateTime::now_utc()),
+            targets: Vec::with_capacity(dsc.targets_map.len()),
+        };
+
+        let purge_source = version_purge_source(&storage, &bucket, dobj, &dsc).await.map(Arc::new);
+        let configured_arns = if is_version_delete_replication(&dobj.delete_object) {
+            configured_replication_arns(&bucket).await
+        } else {
+            None
+        };
+
+        let mut join_set = JoinSet::new();
+
+        // Process each target
+        let expected_targets = dsc
+            .targets_map
+            .values()
+            .filter(|target| target.replicate && (target_arns.is_empty() || target_arns.iter().any(|arn| arn == &target.arn)))
+            .count();
+        for tgt_entry in dsc.targets_map.values() {
+            // Skip targets that should not be replicated
+            if !tgt_entry.replicate {
+                continue;
             }
-            Err((error, reason)) => {
-                warn!(
+
+            // If dobj.TargetArn is not empty string, this is a case of specific target being re-synced.
+            if !target_arns.is_empty() && !target_arns.iter().any(|arn| arn == &tgt_entry.arn) {
+                continue;
+            }
+
+            // The bucket no longer replicates to this target: nothing can ever
+            // confirm the purge remotely, so finish it locally as abandoned.
+            if let Some(configured) = configured_arns.as_ref()
+                && !configured.contains(&tgt_entry.arn)
+            {
+                rinfos
+                    .targets
+                    .push(abandoned_purge_target_info(&bucket, dobj, &tgt_entry.arn));
+                continue;
+            }
+
+            // Get the remote target client
+            let Some(tgt_client) = ReplicationTargetStore::remote_target_client(&bucket, &tgt_entry.arn).await else {
+                debug!(
                     event = EVENT_REPLICATION_DELETE_SKIPPED,
                     component = LOG_COMPONENT_ECSTORE,
                     subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
                     bucket = %bucket,
-                    object = %dobj.delete_object.object_name,
-                    error = %error,
-                    reason,
-                    "Skipping replication delete"
+                    arn = %tgt_entry.arn,
+                    reason = "target_client_missing",
+                    "Skipping replication delete because target client is unavailable"
                 );
-                notify_untracked();
-                return DeleteReplicationAttempt::SourceDeferred;
+                rinfos.targets.push(unavailable_delete_target_info(dobj, &tgt_entry.arn));
+                continue;
+            };
+
+            let dobj_clone = dobj.clone();
+            let purge_source = purge_source.clone();
+
+            // Spawn task in the join set
+            let is_site_peer = tgt_client.is_site_replication_peer();
+            join_set.spawn(async move {
+                let tgt_info = replicate_delete_to_target(&dobj_clone, tgt_client.clone(), purge_source).await;
+                record_replication_scanner_work_outcome_to(
+                    rustfs_scanner_metrics::metrics::global_metrics(),
+                    is_site_peer,
+                    &tgt_info.replication_status,
+                );
+                tgt_info
+            });
+        }
+
+        // Collect all results
+        while let Some(result) = join_set.join_next().await {
+            match result {
+                Ok(tgt_info) => {
+                    rinfos.targets.push(tgt_info);
+                }
+                Err(e) => {
+                    error!(
+                        event = EVENT_RESYNC_TASK_FAILED,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                        bucket = %bucket,
+                        object = %dobj.delete_object.object_name,
+                        operation = "replicate_delete",
+                        error = %e,
+                        "Replication resync task failed"
+                    );
+                    send_event(EventArgs {
+                        bucket_incarnation_id: dobj.notification_bucket_incarnation,
+                        event_name: EventName::ObjectReplicationNotTracked.to_string(),
+                        bucket_name: bucket.clone(),
+                        object: ObjectInfo {
+                            bucket: bucket.clone(),
+                            name: dobj.delete_object.object_name.clone(),
+                            version_id,
+                            delete_marker: dobj.delete_object.delete_marker,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    });
+                }
             }
         }
-    };
 
-    // Initialize replicated infos
-    let mut rinfos = ReplicatedInfos {
-        replication_timestamp: Some(OffsetDateTime::now_utc()),
-        targets: Vec::with_capacity(dsc.targets_map.len()),
-    };
+        let is_version_purge = is_version_delete_replication(&dobj.delete_object);
 
-    let purge_source = version_purge_source(&storage, &bucket, dobj, &dsc).await.map(Arc::new);
-    let configured_arns = if is_version_delete_replication(&dobj.delete_object) {
-        configured_replication_arns(&bucket).await
-    } else {
-        None
-    };
+        // The watcher exists to purge a replicated marker once the SOURCE marker
+        // vanishes. A version purge is that purge already (its failures reach the
+        // journal as a purge entry), so it must not spawn a second watcher that
+        // journals a duplicate intent (backlog#2290).
+        let requires_delayed_purge = should_retry_delete_marker_purge(&dobj.delete_object) && !is_version_purge;
 
-    let mut join_set = JoinSet::new();
-
-    // Process each target
-    let expected_targets = dsc
-        .targets_map
-        .values()
-        .filter(|target| target.replicate && (target_arns.is_empty() || target_arns.iter().any(|arn| arn == &target.arn)))
-        .count();
-    for tgt_entry in dsc.targets_map.values() {
-        // Skip targets that should not be replicated
-        if !tgt_entry.replicate {
-            continue;
-        }
-
-        // If dobj.TargetArn is not empty string, this is a case of specific target being re-synced.
-        if !target_arns.is_empty() && !target_arns.iter().any(|arn| arn == &tgt_entry.arn) {
-            continue;
-        }
-
-        // The bucket no longer replicates to this target: nothing can ever
-        // confirm the purge remotely, so finish it locally as abandoned.
-        if let Some(configured) = configured_arns.as_ref()
-            && !configured.contains(&tgt_entry.arn)
-        {
-            rinfos
-                .targets
-                .push(abandoned_purge_target_info(&bucket, dobj, &tgt_entry.arn));
-            continue;
-        }
-
-        // Get the remote target client
-        let Some(tgt_client) = ReplicationTargetStore::remote_target_client(&bucket, &tgt_entry.arn).await else {
-            debug!(
-                event = EVENT_REPLICATION_DELETE_SKIPPED,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                bucket = %bucket,
-                arn = %tgt_entry.arn,
-                reason = "target_client_missing",
-                "Skipping replication delete because target client is unavailable"
-            );
-            rinfos.targets.push(unavailable_delete_target_info(dobj, &tgt_entry.arn));
-            continue;
+        let (replication_status, prev_status) = if !is_version_purge {
+            (
+                rinfos.replication_status(),
+                dobj.delete_object
+                    .replication_state
+                    .as_ref()
+                    .map(|v| v.composite_replication_status())
+                    .unwrap_or(ReplicationStatusType::Empty),
+            )
+        } else {
+            (
+                ReplicationStatusType::from(rinfos.version_purge_status()),
+                ReplicationStatusType::from(
+                    dobj.delete_object
+                        .replication_state
+                        .as_ref()
+                        .map(|v| v.composite_version_purge_status())
+                        .unwrap_or(VersionPurgeStatusType::Empty),
+                ),
+            )
         };
 
-        let dobj_clone = dobj.clone();
-        let purge_source = purge_source.clone();
-
-        // Spawn task in the join set
-        let is_site_peer = tgt_client.is_site_replication_peer();
-        join_set.spawn(async move {
-            let tgt_info = replicate_delete_to_target(&dobj_clone, tgt_client.clone(), purge_source).await;
-            record_replication_scanner_work_outcome_to(
-                rustfs_scanner_metrics::metrics::global_metrics(),
-                is_site_peer,
-                &tgt_info.replication_status,
-            );
-            tgt_info
-        });
-    }
-
-    // Collect all results
-    while let Some(result) = join_set.join_next().await {
-        match result {
-            Ok(tgt_info) => {
-                rinfos.targets.push(tgt_info);
+        if let Some(stats) = runtime_sources::replication_stats() {
+            for tgt in rinfos.targets.iter() {
+                if tgt.replication_status != tgt.prev_replication_status {
+                    stats
+                        .update(&bucket, tgt, tgt.replication_status.clone(), tgt.prev_replication_status.clone())
+                        .await;
+                }
             }
-            Err(e) => {
-                error!(
-                    event = EVENT_RESYNC_TASK_FAILED,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                    bucket = %bucket,
-                    object = %dobj.delete_object.object_name,
-                    operation = "replicate_delete",
-                    error = %e,
-                    "Replication resync task failed"
-                );
+        }
+
+        let delete_version_id = dobj.delete_object.version_id.map(|v| v.to_string());
+        note_replication_terminal_failure(&bucket, &dobj.delete_object.object_name, delete_version_id.as_deref(), &rinfos);
+
+        let mut drs = get_replication_state(
+            &rinfos,
+            &dobj.delete_object.replication_state.clone().unwrap_or_default(),
+            delete_version_id,
+        );
+        if replication_status != prev_status {
+            drs.replication_timestamp = Some(OffsetDateTime::now_utc());
+        }
+
+        if requires_delayed_purge {
+            // Hand the watcher the MERGED replication state: `drs` folds this
+            // round's per-target results into the previous state, including the
+            // version ids the targets assigned to the markers they just created.
+            // Spawning with the pre-merge `dobj` made the purge fall back to a
+            // source-derived id, which a target that mints its own ids answers
+            // with an idempotent 204 — the intent was then dropped while the
+            // real marker stayed behind.
+            let bucket_clone = bucket.clone();
+            let mut dobj_clone = dobj.clone();
+            dobj_clone.delete_object.replication_state = Some(drs.clone());
+            let dsc_clone = dsc.clone();
+            let storage_clone = storage.clone();
+            tokio::spawn(async move {
+                watch_and_purge_source_delete_marker(bucket_clone, dobj_clone, dsc_clone, storage_clone).await;
+            });
+        }
+
+        let event_name = if replication_status == ReplicationStatusType::Completed {
+            EventName::ObjectReplicationComplete.to_string()
+        } else {
+            EventName::ObjectReplicationFailed.to_string()
+        };
+
+        let state_persisted = match storage
+            .delete_object(
+                &bucket,
+                &dobj.delete_object.object_name,
+                ObjectOptions {
+                    version_id: version_id.map(|v| v.to_string()),
+                    mod_time: dobj.delete_object.delete_marker_mtime,
+                    delete_replication: Some(drs),
+                    versioned: ReplicationVersioningStore::prefix_enabled(&bucket, &dobj.delete_object.object_name).await,
+                    version_suspended: ReplicationVersioningStore::prefix_suspended(&bucket, &dobj.delete_object.object_name)
+                        .await,
+                    ..Default::default()
+                },
+            )
+            .await
+        {
+            Ok(object) => {
                 send_event(EventArgs {
                     bucket_incarnation_id: dobj.notification_bucket_incarnation,
-                    event_name: EventName::ObjectReplicationNotTracked.to_string(),
+                    event_name,
+                    bucket_name: bucket.clone(),
+                    object,
+                    ..Default::default()
+                });
+                true
+            }
+            Err(e) => {
+                // A batch purge or another worker may have removed this version
+                // already. Remote failures still control the final outcome below.
+                let source_already_purged = is_version_purge && (is_err_object_not_found(&e) || is_err_version_not_found(&e));
+                if !source_already_purged {
+                    error!(
+                        event = EVENT_RESYNC_TARGET_OPERATION_FAILED,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                        bucket = %bucket,
+                        arn = %dobj.target_arn,
+                        object = %dobj.delete_object.object_name,
+                        operation = "apply_replication_delete_state",
+                        error = %e,
+                        "Replication target operation failed"
+                    );
+                }
+                send_event(EventArgs {
+                    bucket_incarnation_id: dobj.notification_bucket_incarnation,
+                    event_name,
                     bucket_name: bucket.clone(),
                     object: ObjectInfo {
                         bucket: bucket.clone(),
@@ -2869,159 +3010,27 @@ pub(crate) async fn replicate_delete_attempt<S: ReplicationStorage>(
                     },
                     ..Default::default()
                 });
+                source_already_purged
             }
+        };
+
+        if !state_persisted {
+            // The targets were driven, but the result never reached the source
+            // metadata, so a scanner pass would still see the pre-attempt state.
+            return DeleteReplicationAttempt::SourceDeferred;
         }
+        DeleteReplicationAttempt::from_finished(replicate_delete_outcome(
+            expected_targets,
+            rinfos.targets.len(),
+            state_persisted,
+            // Source state is verified by construction here: a verification
+            // error returns early above instead of replicating unverified.
+            true,
+            &replication_status,
+        ))
     }
-
-    let is_version_purge = is_version_delete_replication(&dobj.delete_object);
-
-    // The watcher exists to purge a replicated marker once the SOURCE marker
-    // vanishes. A version purge is that purge already (its failures reach the
-    // journal as a purge entry), so it must not spawn a second watcher that
-    // journals a duplicate intent (backlog#2290).
-    let requires_delayed_purge = should_retry_delete_marker_purge(&dobj.delete_object) && !is_version_purge;
-
-    let (replication_status, prev_status) = if !is_version_purge {
-        (
-            rinfos.replication_status(),
-            dobj.delete_object
-                .replication_state
-                .as_ref()
-                .map(|v| v.composite_replication_status())
-                .unwrap_or(ReplicationStatusType::Empty),
-        )
-    } else {
-        (
-            ReplicationStatusType::from(rinfos.version_purge_status()),
-            ReplicationStatusType::from(
-                dobj.delete_object
-                    .replication_state
-                    .as_ref()
-                    .map(|v| v.composite_version_purge_status())
-                    .unwrap_or(VersionPurgeStatusType::Empty),
-            ),
-        )
-    };
-
-    if let Some(stats) = runtime_sources::replication_stats() {
-        for tgt in rinfos.targets.iter() {
-            if tgt.replication_status != tgt.prev_replication_status {
-                stats
-                    .update(&bucket, tgt, tgt.replication_status.clone(), tgt.prev_replication_status.clone())
-                    .await;
-            }
-        }
-    }
-
-    let delete_version_id = dobj.delete_object.version_id.map(|v| v.to_string());
-    note_replication_terminal_failure(&bucket, &dobj.delete_object.object_name, delete_version_id.as_deref(), &rinfos);
-
-    let mut drs = get_replication_state(
-        &rinfos,
-        &dobj.delete_object.replication_state.clone().unwrap_or_default(),
-        delete_version_id,
-    );
-    if replication_status != prev_status {
-        drs.replication_timestamp = Some(OffsetDateTime::now_utc());
-    }
-
-    if requires_delayed_purge {
-        // Hand the watcher the MERGED replication state: `drs` folds this
-        // round's per-target results into the previous state, including the
-        // version ids the targets assigned to the markers they just created.
-        // Spawning with the pre-merge `dobj` made the purge fall back to a
-        // source-derived id, which a target that mints its own ids answers
-        // with an idempotent 204 — the intent was then dropped while the
-        // real marker stayed behind.
-        let bucket_clone = bucket.clone();
-        let mut dobj_clone = dobj.clone();
-        dobj_clone.delete_object.replication_state = Some(drs.clone());
-        let dsc_clone = dsc.clone();
-        let storage_clone = storage.clone();
-        tokio::spawn(async move {
-            watch_and_purge_source_delete_marker(bucket_clone, dobj_clone, dsc_clone, storage_clone).await;
-        });
-    }
-
-    let event_name = if replication_status == ReplicationStatusType::Completed {
-        EventName::ObjectReplicationComplete.to_string()
-    } else {
-        EventName::ObjectReplicationFailed.to_string()
-    };
-
-    let state_persisted = match storage
-        .delete_object(
-            &bucket,
-            &dobj.delete_object.object_name,
-            ObjectOptions {
-                version_id: version_id.map(|v| v.to_string()),
-                mod_time: dobj.delete_object.delete_marker_mtime,
-                delete_replication: Some(drs),
-                versioned: ReplicationVersioningStore::prefix_enabled(&bucket, &dobj.delete_object.object_name).await,
-                version_suspended: ReplicationVersioningStore::prefix_suspended(&bucket, &dobj.delete_object.object_name).await,
-                ..Default::default()
-            },
-        )
-        .await
-    {
-        Ok(object) => {
-            send_event(EventArgs {
-                bucket_incarnation_id: dobj.notification_bucket_incarnation,
-                event_name,
-                bucket_name: bucket.clone(),
-                object,
-                ..Default::default()
-            });
-            true
-        }
-        Err(e) => {
-            // A batch purge or another worker may have removed this version
-            // already. Remote failures still control the final outcome below.
-            let source_already_purged = is_version_purge && (is_err_object_not_found(&e) || is_err_version_not_found(&e));
-            if !source_already_purged {
-                error!(
-                    event = EVENT_RESYNC_TARGET_OPERATION_FAILED,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                    bucket = %bucket,
-                    arn = %dobj.target_arn,
-                    object = %dobj.delete_object.object_name,
-                    operation = "apply_replication_delete_state",
-                    error = %e,
-                    "Replication target operation failed"
-                );
-            }
-            send_event(EventArgs {
-                bucket_incarnation_id: dobj.notification_bucket_incarnation,
-                event_name,
-                bucket_name: bucket.clone(),
-                object: ObjectInfo {
-                    bucket: bucket.clone(),
-                    name: dobj.delete_object.object_name.clone(),
-                    version_id,
-                    delete_marker: dobj.delete_object.delete_marker,
-                    ..Default::default()
-                },
-                ..Default::default()
-            });
-            source_already_purged
-        }
-    };
-
-    if !state_persisted {
-        // The targets were driven, but the result never reached the source
-        // metadata, so a scanner pass would still see the pre-attempt state.
-        return DeleteReplicationAttempt::SourceDeferred;
-    }
-    DeleteReplicationAttempt::from_finished(replicate_delete_outcome(
-        expected_targets,
-        rinfos.targets.len(),
-        state_persisted,
-        // Source state is verified by construction here: a verification
-        // error returns early above instead of replicating unverified.
-        true,
-        &replication_status,
-    ))
+    .boxed()
+    .await
 }
 
 /// Reads the source version addressed by `delete_marker_version_id` so a
@@ -3307,194 +3316,87 @@ async fn purge_stale_delete_marker_targets(bucket: &str, dobj: &DeletedObjectRep
 }
 
 async fn replicate_force_delete_to_targets<S: ReplicationStorage>(dobj: &DeletedObjectReplicationInfo, storage: Arc<S>) -> bool {
-    let incarnation_id = dobj.notification_bucket_incarnation;
-    let bucket = &dobj.bucket;
-    let object_name = &dobj.delete_object.object_name;
-    let admitted_target_arns = dobj.admitted_target_arns();
+    async move {
+        let incarnation_id = dobj.notification_bucket_incarnation;
+        let bucket = &dobj.bucket;
+        let object_name = &dobj.delete_object.object_name;
+        let admitted_target_arns = dobj.admitted_target_arns();
 
-    let legacy_target_arns = if admitted_target_arns.is_empty() {
-        match get_replication_config(bucket).await {
-            Ok(Some(config)) => config.filter_target_arns(&ObjectOpts {
-                name: object_name.clone(),
-                ..Default::default()
-            }),
-            Ok(None) => {
-                debug!(
-                    event = EVENT_REPLICATION_FORCE_DELETE_SKIPPED,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                    bucket = %bucket,
-                    reason = "replication_config_missing",
-                    "Skipping replication force-delete because replication config is missing"
-                );
-                send_local_event(EventArgs {
-                    bucket_incarnation_id: incarnation_id,
-                    event_name: EventName::ObjectReplicationNotTracked.to_string(),
-                    bucket_name: bucket.clone(),
-                    object: ObjectInfo {
-                        bucket: bucket.clone(),
-                        name: object_name.clone(),
+        let legacy_target_arns = if admitted_target_arns.is_empty() {
+            match get_replication_config(bucket).await {
+                Ok(Some(config)) => config.filter_target_arns(&ObjectOpts {
+                    name: object_name.clone(),
+                    ..Default::default()
+                }),
+                Ok(None) => {
+                    debug!(
+                        event = EVENT_REPLICATION_FORCE_DELETE_SKIPPED,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                        bucket = %bucket,
+                        reason = "replication_config_missing",
+                        "Skipping replication force-delete because replication config is missing"
+                    );
+                    send_local_event(EventArgs {
+                        bucket_incarnation_id: incarnation_id,
+                        event_name: EventName::ObjectReplicationNotTracked.to_string(),
+                        bucket_name: bucket.clone(),
+                        object: ObjectInfo {
+                            bucket: bucket.clone(),
+                            name: object_name.clone(),
+                            ..Default::default()
+                        },
+                        user_agent: "Internal: [Replication]".to_string(),
                         ..Default::default()
-                    },
-                    user_agent: "Internal: [Replication]".to_string(),
-                    ..Default::default()
-                });
-                Vec::new()
-            }
-            Err(err) => {
-                debug!(
-                    event = EVENT_REPLICATION_FORCE_DELETE_SKIPPED,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                    bucket = %bucket,
-                    error = %err,
-                    reason = "replication_config_lookup_failed",
-                    "Skipping replication force-delete because replication config lookup failed"
-                );
-                send_local_event(EventArgs {
-                    bucket_incarnation_id: incarnation_id,
-                    event_name: EventName::ObjectReplicationNotTracked.to_string(),
-                    bucket_name: bucket.clone(),
-                    object: ObjectInfo {
-                        bucket: bucket.clone(),
-                        name: object_name.clone(),
+                    });
+                    Vec::new()
+                }
+                Err(err) => {
+                    debug!(
+                        event = EVENT_REPLICATION_FORCE_DELETE_SKIPPED,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                        bucket = %bucket,
+                        error = %err,
+                        reason = "replication_config_lookup_failed",
+                        "Skipping replication force-delete because replication config lookup failed"
+                    );
+                    send_local_event(EventArgs {
+                        bucket_incarnation_id: incarnation_id,
+                        event_name: EventName::ObjectReplicationNotTracked.to_string(),
+                        bucket_name: bucket.clone(),
+                        object: ObjectInfo {
+                            bucket: bucket.clone(),
+                            name: object_name.clone(),
+                            ..Default::default()
+                        },
+                        user_agent: "Internal: [Replication]".to_string(),
                         ..Default::default()
-                    },
-                    user_agent: "Internal: [Replication]".to_string(),
-                    ..Default::default()
-                });
-                Vec::new()
+                    });
+                    Vec::new()
+                }
             }
-        }
-    } else {
-        Vec::new()
-    };
-
-    let force_delete_lock_key = replication_lock_key(object_name, None);
-    let ns_lock = match storage.new_ns_lock(bucket, &force_delete_lock_key).await {
-        Ok(ns_lock) => ns_lock,
-        Err(e) => {
-            warn!(
-                event = EVENT_REPLICATION_FORCE_DELETE_SKIPPED,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                bucket = %bucket,
-                object = %object_name,
-                reason = "ns_lock_create_failed",
-                error = %e,
-                "Skipping replication force-delete"
-            );
-            send_local_event(EventArgs {
-                bucket_incarnation_id: incarnation_id,
-                event_name: EventName::ObjectReplicationNotTracked.to_string(),
-                bucket_name: bucket.clone(),
-                object: ObjectInfo {
-                    bucket: bucket.clone(),
-                    name: object_name.clone(),
-                    ..Default::default()
-                },
-                user_agent: "Internal: [Replication]".to_string(),
-                ..Default::default()
-            });
-            return false;
-        }
-    };
-
-    let _lock_guard = match ns_lock.get_write_lock(ReplicationLockTiming::acquire_timeout()).await {
-        Ok(guard) => guard,
-        Err(e) => {
-            warn!(
-                event = EVENT_REPLICATION_FORCE_DELETE_SKIPPED,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                bucket = %bucket,
-                object = %object_name,
-                reason = "write_lock_failed",
-                error = %e,
-                "Skipping replication force-delete"
-            );
-            send_local_event(EventArgs {
-                bucket_incarnation_id: incarnation_id,
-                event_name: EventName::ObjectReplicationNotTracked.to_string(),
-                bucket_name: bucket.clone(),
-                object: ObjectInfo {
-                    bucket: bucket.clone(),
-                    name: object_name.clone(),
-                    ..Default::default()
-                },
-                user_agent: "Internal: [Replication]".to_string(),
-                ..Default::default()
-            });
-            return false;
-        }
-    };
-
-    let tgt_arns = if admitted_target_arns.is_empty() {
-        legacy_target_arns
-    } else {
-        admitted_target_arns
-    };
-    if tgt_arns.is_empty() {
-        return false;
-    }
-
-    let mut join_set = JoinSet::new();
-    let mut all_succeeded = true;
-    let mut target_infos = Vec::with_capacity(tgt_arns.len());
-
-    for arn in tgt_arns {
-        let Some(tgt_client) = ReplicationTargetStore::remote_target_client(bucket, &arn).await else {
-            all_succeeded = false;
-            target_infos.push(force_delete_target_info(
-                dobj.op_type,
-                &arn,
-                "",
-                false,
-                Err(TARGET_CLIENT_UNAVAILABLE_ERROR.to_string()),
-            ));
-            debug!(
-                event = EVENT_REPLICATION_FORCE_DELETE_SKIPPED,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                bucket = %bucket,
-                arn = %arn,
-                reason = "target_client_missing",
-                "Skipping replication force-delete because target client is unavailable"
-            );
-            send_local_event(EventArgs {
-                bucket_incarnation_id: incarnation_id,
-                event_name: EventName::ObjectReplicationNotTracked.to_string(),
-                bucket_name: bucket.clone(),
-                object: ObjectInfo {
-                    bucket: bucket.clone(),
-                    name: object_name.clone(),
-                    ..Default::default()
-                },
-                user_agent: "Internal: [Replication]".to_string(),
-                ..Default::default()
-            });
-            continue;
+        } else {
+            Vec::new()
         };
 
-        let bucket = bucket.clone();
-        let object_name = object_name.clone();
-        let op_type = dobj.op_type;
-
-        join_set.spawn(async move {
-            if ReplicationTargetStore::target_is_offline(&tgt_client).await {
-                error!(
+        let force_delete_lock_key = replication_lock_key(object_name, None);
+        let ns_lock = match storage.new_ns_lock(bucket, &force_delete_lock_key).await {
+            Ok(ns_lock) => ns_lock,
+            Err(e) => {
+                warn!(
                     event = EVENT_REPLICATION_FORCE_DELETE_SKIPPED,
                     component = LOG_COMPONENT_ECSTORE,
                     subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
                     bucket = %bucket,
-                    arn = %tgt_client.arn,
-                    reason = "target_offline",
-                    endpoint = %tgt_client.to_url(),
+                    object = %object_name,
+                    reason = "ns_lock_create_failed",
+                    error = %e,
                     "Skipping replication force-delete"
                 );
                 send_local_event(EventArgs {
                     bucket_incarnation_id: incarnation_id,
-                    event_name: EventName::ObjectReplicationFailed.to_string(),
+                    event_name: EventName::ObjectReplicationNotTracked.to_string(),
                     bucket_name: bucket.clone(),
                     object: ObjectInfo {
                         bucket: bucket.clone(),
@@ -3504,34 +3406,26 @@ async fn replicate_force_delete_to_targets<S: ReplicationStorage>(dobj: &Deleted
                     user_agent: "Internal: [Replication]".to_string(),
                     ..Default::default()
                 });
-                return force_delete_target_info(
-                    op_type,
-                    &tgt_client.arn,
-                    &tgt_client.endpoint,
-                    tgt_client.secure,
-                    Err(FORCE_DELETE_TARGET_OFFLINE_ERROR.to_string()),
-                );
+                return false;
             }
+        };
 
-            let started = Instant::now();
-            if let Err(e) = tgt_client
-                .remove_object(&tgt_client.bucket, &object_name, None, replication_force_delete_remove_options())
-                .await
-            {
-                error!(
-                    event = EVENT_RESYNC_TARGET_OPERATION_FAILED,
+        let _lock_guard = match ns_lock.get_write_lock(ReplicationLockTiming::acquire_timeout()).await {
+            Ok(guard) => guard,
+            Err(e) => {
+                warn!(
+                    event = EVENT_REPLICATION_FORCE_DELETE_SKIPPED,
                     component = LOG_COMPONENT_ECSTORE,
                     subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
                     bucket = %bucket,
                     object = %object_name,
-                    arn = %tgt_client.arn,
-                    operation = "force_delete_remove_object",
+                    reason = "write_lock_failed",
                     error = %e,
-                    "Replication target operation failed"
+                    "Skipping replication force-delete"
                 );
                 send_local_event(EventArgs {
                     bucket_incarnation_id: incarnation_id,
-                    event_name: EventName::ObjectReplicationFailed.to_string(),
+                    event_name: EventName::ObjectReplicationNotTracked.to_string(),
                     bucket_name: bucket.clone(),
                     object: ObjectInfo {
                         bucket: bucket.clone(),
@@ -3541,60 +3435,179 @@ async fn replicate_force_delete_to_targets<S: ReplicationStorage>(dobj: &Deleted
                     user_agent: "Internal: [Replication]".to_string(),
                     ..Default::default()
                 });
-                return force_delete_target_info(
-                    op_type,
-                    &tgt_client.arn,
-                    &tgt_client.endpoint,
-                    tgt_client.secure,
-                    Err(e.to_string()),
-                );
+                return false;
             }
+        };
 
-            force_delete_target_info(op_type, &tgt_client.arn, &tgt_client.endpoint, tgt_client.secure, Ok(started.elapsed()))
-        });
-    }
+        let tgt_arns = if admitted_target_arns.is_empty() {
+            legacy_target_arns
+        } else {
+            admitted_target_arns
+        };
+        if tgt_arns.is_empty() {
+            return false;
+        }
 
-    while let Some(result) = join_set.join_next().await {
-        match result {
-            Ok(info) => {
-                all_succeeded &= info.replication_status == ReplicationStatusType::Completed;
-                target_infos.push(info);
-            }
-            Err(error) => {
+        let mut join_set = JoinSet::new();
+        let mut all_succeeded = true;
+        let mut target_infos = Vec::with_capacity(tgt_arns.len());
+
+        for arn in tgt_arns {
+            let Some(tgt_client) = ReplicationTargetStore::remote_target_client(bucket, &arn).await else {
                 all_succeeded = false;
-                error!(
-                    event = EVENT_RESYNC_TASK_FAILED,
+                target_infos.push(force_delete_target_info(
+                    dobj.op_type,
+                    &arn,
+                    "",
+                    false,
+                    Err(TARGET_CLIENT_UNAVAILABLE_ERROR.to_string()),
+                ));
+                debug!(
+                    event = EVENT_REPLICATION_FORCE_DELETE_SKIPPED,
                     component = LOG_COMPONENT_ECSTORE,
                     subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
                     bucket = %bucket,
-                    object = %object_name,
-                    operation = "force_delete",
-                    error = %error,
-                    "Replication resync task failed"
+                    arn = %arn,
+                    reason = "target_client_missing",
+                    "Skipping replication force-delete because target client is unavailable"
                 );
+                send_local_event(EventArgs {
+                    bucket_incarnation_id: incarnation_id,
+                    event_name: EventName::ObjectReplicationNotTracked.to_string(),
+                    bucket_name: bucket.clone(),
+                    object: ObjectInfo {
+                        bucket: bucket.clone(),
+                        name: object_name.clone(),
+                        ..Default::default()
+                    },
+                    user_agent: "Internal: [Replication]".to_string(),
+                    ..Default::default()
+                });
+                continue;
+            };
+
+            let bucket = bucket.clone();
+            let object_name = object_name.clone();
+            let op_type = dobj.op_type;
+
+            join_set.spawn(async move {
+                if ReplicationTargetStore::target_is_offline(&tgt_client).await {
+                    error!(
+                        event = EVENT_REPLICATION_FORCE_DELETE_SKIPPED,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                        bucket = %bucket,
+                        arn = %tgt_client.arn,
+                        reason = "target_offline",
+                        endpoint = %tgt_client.to_url(),
+                        "Skipping replication force-delete"
+                    );
+                    send_local_event(EventArgs {
+                        bucket_incarnation_id: incarnation_id,
+                        event_name: EventName::ObjectReplicationFailed.to_string(),
+                        bucket_name: bucket.clone(),
+                        object: ObjectInfo {
+                            bucket: bucket.clone(),
+                            name: object_name.clone(),
+                            ..Default::default()
+                        },
+                        user_agent: "Internal: [Replication]".to_string(),
+                        ..Default::default()
+                    });
+                    return force_delete_target_info(
+                        op_type,
+                        &tgt_client.arn,
+                        &tgt_client.endpoint,
+                        tgt_client.secure,
+                        Err(FORCE_DELETE_TARGET_OFFLINE_ERROR.to_string()),
+                    );
+                }
+
+                let started = Instant::now();
+                if let Err(e) = tgt_client
+                    .remove_object(&tgt_client.bucket, &object_name, None, replication_force_delete_remove_options())
+                    .await
+                {
+                    error!(
+                        event = EVENT_RESYNC_TARGET_OPERATION_FAILED,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                        bucket = %bucket,
+                        object = %object_name,
+                        arn = %tgt_client.arn,
+                        operation = "force_delete_remove_object",
+                        error = %e,
+                        "Replication target operation failed"
+                    );
+                    send_local_event(EventArgs {
+                        bucket_incarnation_id: incarnation_id,
+                        event_name: EventName::ObjectReplicationFailed.to_string(),
+                        bucket_name: bucket.clone(),
+                        object: ObjectInfo {
+                            bucket: bucket.clone(),
+                            name: object_name.clone(),
+                            ..Default::default()
+                        },
+                        user_agent: "Internal: [Replication]".to_string(),
+                        ..Default::default()
+                    });
+                    return force_delete_target_info(
+                        op_type,
+                        &tgt_client.arn,
+                        &tgt_client.endpoint,
+                        tgt_client.secure,
+                        Err(e.to_string()),
+                    );
+                }
+
+                force_delete_target_info(op_type, &tgt_client.arn, &tgt_client.endpoint, tgt_client.secure, Ok(started.elapsed()))
+            });
+        }
+
+        while let Some(result) = join_set.join_next().await {
+            match result {
+                Ok(info) => {
+                    all_succeeded &= info.replication_status == ReplicationStatusType::Completed;
+                    target_infos.push(info);
+                }
+                Err(error) => {
+                    all_succeeded = false;
+                    error!(
+                        event = EVENT_RESYNC_TASK_FAILED,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                        bucket = %bucket,
+                        object = %object_name,
+                        operation = "force_delete",
+                        error = %error,
+                        "Replication resync task failed"
+                    );
+                }
             }
         }
+
+        record_force_delete_target_stats(bucket, &target_infos).await;
+
+        if all_succeeded
+            && let Some(operation_id) = dobj.delete_object.force_delete_id
+            && let Err(error) = super::replication_pool::complete_force_delete_intent(storage, operation_id).await
+        {
+            warn!(
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                bucket = %bucket,
+                object = %object_name,
+                operation_id = %operation_id,
+                error = %error,
+                "Force-delete replication completed but durable intent cleanup failed"
+            );
+            return false;
+        }
+
+        all_succeeded
     }
-
-    record_force_delete_target_stats(bucket, &target_infos).await;
-
-    if all_succeeded
-        && let Some(operation_id) = dobj.delete_object.force_delete_id
-        && let Err(error) = super::replication_pool::complete_force_delete_intent(storage, operation_id).await
-    {
-        warn!(
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-            bucket = %bucket,
-            object = %object_name,
-            operation_id = %operation_id,
-            error = %error,
-            "Force-delete replication completed but durable intent cleanup failed"
-        );
-        return false;
-    }
-
-    all_succeeded
+    .boxed()
+    .await
 }
 
 const FORCE_DELETE_TARGET_OFFLINE_ERROR: &str = "replication target is offline";
@@ -3858,6 +3871,7 @@ async fn replicate_delete_to_target(
     tgt_client: Arc<TargetClient>,
     purge_source: Option<Arc<VersionPurgeSource>>,
 ) -> ReplicatedTargetInfo {
+    async move {
     let mut rinfo = dobj
         .delete_object
         .replication_state
@@ -4209,10 +4223,15 @@ async fn replicate_delete_to_target(
     }
 
     rinfo
+    }
+    .boxed()
+    .await
 }
 
 pub async fn replicate_object<S: ReplicationStorage>(roi: ReplicateObjectInfo, storage: Arc<S>) -> ReplicationState {
-    replicate_object_with_outcome(&roi, storage).await.0
+    async move { replicate_object_with_outcome(&roi, storage).await.0 }
+        .boxed()
+        .await
 }
 
 enum ReplicationStatePersistOutcome {
@@ -4367,140 +4386,36 @@ pub(crate) async fn replicate_object_with_outcome<S: ReplicationStorage>(
     roi: &ReplicateObjectInfo,
     storage: Arc<S>,
 ) -> (ReplicationState, ReplicationAttemptDisposition) {
-    // Conflicting compatibility aliases, empty opaque timestamps, and invalid
-    // mutation UUIDs are corruption, not evidence that another generation
-    // superseded this task. Fail before any target I/O and keep the MRF entry
-    // retryable instead of repeatedly transmitting and then acknowledging it.
-    if let Some(outcome) = replication_attempt_preflight(roi) {
-        return outcome;
-    }
-
-    let bucket = roi.bucket.clone();
-    let object = roi.name.clone();
-
-    let tgt_arns = roi.admitted_target_arns();
-
-    // Acquire a per-object-version namespace lock so that at most one worker (across all
-    // cluster nodes and MRF retry goroutines) replicates this object version at a time
-    // without serializing distinct versions of the same key.
-    let obj_lock_key = replication_lock_key(&object, roi.version_id);
-    let obj_ns_lock = match storage.new_ns_lock(&bucket, &obj_lock_key).await {
-        Ok(l) => l,
-        Err(e) => {
-            debug!(
-                event = EVENT_RESYNC_RUNTIME_SKIPPED,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                bucket = %bucket,
-                object = %object,
-                error = %e,
-                reason = "ns_lock_create_failed",
-                "Skipping replication object"
-            );
-            send_local_event(EventArgs {
-                bucket_incarnation_id: roi.notification_bucket_incarnation,
-                event_name: EventName::ObjectReplicationNotTracked.to_string(),
-                bucket_name: bucket.clone(),
-                object: roi.to_object_info(),
-                user_agent: "Internal: [Replication]".to_string(),
-                ..Default::default()
-            });
-            return (roi.replication_state.clone().unwrap_or_default(), ReplicationAttemptDisposition::Retry);
+    async move {
+        // Conflicting compatibility aliases, empty opaque timestamps, and invalid
+        // mutation UUIDs are corruption, not evidence that another generation
+        // superseded this task. Fail before any target I/O and keep the MRF entry
+        // retryable instead of repeatedly transmitting and then acknowledging it.
+        if let Some(outcome) = replication_attempt_preflight(roi) {
+            return outcome;
         }
-    };
-    let resync_existing = roi.op_type == ReplicationType::ExistingObject && roi.existing_obj_resync.must_resync();
-    let acquired = acquire_object_write_lock(&obj_ns_lock, ReplicationLockTiming::acquire_timeout(), resync_existing).await;
-    let obj_lock_guard = match acquired {
-        Ok(g) => g,
-        Err(e) => {
-            debug!(
-                event = EVENT_RESYNC_RUNTIME_SKIPPED,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                bucket = %bucket,
-                object = %object,
-                error = %e,
-                reason = "ns_lock_write_lock_failed",
-                "Skipping replication object"
-            );
-            send_local_event(EventArgs {
-                bucket_incarnation_id: roi.notification_bucket_incarnation,
-                event_name: EventName::ObjectReplicationNotTracked.to_string(),
-                bucket_name: bucket.clone(),
-                object: roi.to_object_info(),
-                user_agent: "Internal: [Replication]".to_string(),
-                ..Default::default()
-            });
-            let disposition = if resync_existing && matches!(e, rustfs_lock::LockError::Timeout { .. }) {
-                ReplicationAttemptDisposition::LockBusy
-            } else {
-                ReplicationAttemptDisposition::Retry
-            };
-            return (roi.replication_state.clone().unwrap_or_default(), disposition);
-        }
-    };
 
-    let mut join_set = JoinSet::new();
-    let mut rinfos = ReplicatedInfos {
-        replication_timestamp: Some(OffsetDateTime::now_utc()),
-        targets: Vec::with_capacity(tgt_arns.len()),
-    };
+        let bucket = roi.bucket.clone();
+        let object = roi.name.clone();
 
-    for arn in tgt_arns {
-        let Some(tgt_client) = ReplicationTargetStore::remote_target_client(&bucket, &arn).await else {
-            // Deliberately debug: this fires once per object per ARN, so a target that
-            // stays unreachable would flood the log from the replication hot path. The
-            // condition is reported once per pass by the site-replication reconciler and
-            // once per rebuild by `update_all_targets`, which is where an operator can act
-            // on it; the FAILED state below preserves retry visibility and the
-            // aggregate result emits the user-visible failure event once.
-            debug!(
-                event = EVENT_RESYNC_RUNTIME_SKIPPED,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                bucket = %bucket,
-                object = %object,
-                arn = %arn,
-                reason = "target_client_missing",
-                "Replication target client unavailable"
-            );
-            rinfos.targets.push(unavailable_object_target_info(roi, &arn));
-            continue;
-        };
+        let tgt_arns = roi.admitted_target_arns();
 
-        let roi_clone = roi.clone();
-        let storage_clone = storage.clone();
-        let is_site_peer = tgt_client.is_site_replication_peer();
-        join_set.spawn(async move {
-            let tgt_info = if roi_clone.op_type == ReplicationType::Object {
-                roi_clone.replicate_object(storage_clone, tgt_client).await
-            } else {
-                roi_clone.replicate_all(storage_clone, tgt_client).await
-            };
-            record_replication_scanner_work_outcome_to(
-                rustfs_scanner_metrics::metrics::global_metrics(),
-                is_site_peer,
-                &tgt_info.replication_status,
-            );
-            tgt_info
-        });
-    }
-
-    while let Some(result) = join_set.join_next().await {
-        match result {
-            Ok(tgt_info) => {
-                rinfos.targets.push(tgt_info);
-            }
+        // Acquire a per-object-version namespace lock so that at most one worker (across all
+        // cluster nodes and MRF retry goroutines) replicates this object version at a time
+        // without serializing distinct versions of the same key.
+        let obj_lock_key = replication_lock_key(&object, roi.version_id);
+        let obj_ns_lock = match storage.new_ns_lock(&bucket, &obj_lock_key).await {
+            Ok(l) => l,
             Err(e) => {
-                error!(
-                    event = EVENT_RESYNC_TASK_FAILED,
+                debug!(
+                    event = EVENT_RESYNC_RUNTIME_SKIPPED,
                     component = LOG_COMPONENT_ECSTORE,
                     subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
                     bucket = %bucket,
                     object = %object,
-                    operation = "replicate_object",
                     error = %e,
-                    "Replication resync task failed"
+                    reason = "ns_lock_create_failed",
+                    "Skipping replication object"
                 );
                 send_local_event(EventArgs {
                     bucket_incarnation_id: roi.notification_bucket_incarnation,
@@ -4510,171 +4425,279 @@ pub(crate) async fn replicate_object_with_outcome<S: ReplicationStorage>(
                     user_agent: "Internal: [Replication]".to_string(),
                     ..Default::default()
                 });
+                return (roi.replication_state.clone().unwrap_or_default(), ReplicationAttemptDisposition::Retry);
             }
-        }
-    }
-
-    let version_id = roi.version_id.map(|v| v.to_string());
-
-    let previous_state = roi.replication_state.clone().unwrap_or_default();
-    let mut merged_state = get_replication_state(&rinfos, &previous_state, version_id.clone());
-    let mut replication_status = merged_state.composite_replication_status();
-    let new_replication_internal = merged_state.replication_status_internal.clone();
-    let mut object_info = roi.to_object_info();
-    let any_target_offline = rinfos.targets.iter().any(target_failed_offline);
-    let mut disposition = ReplicationAttemptDisposition::Persisted;
-    let mut suppress_terminal_publication = false;
-    let target_version_ledger: Vec<(String, String)> = rinfos
-        .targets
-        .iter()
-        .filter(|target| !target.is_empty())
-        .filter_map(|target| Some((target.arn.clone(), target.target_version_id.clone()?)))
-        .collect();
-    let resync_stamps: Vec<(String, String)> = rinfos
-        .targets
-        .iter()
-        .filter(|target| !target.is_empty() && !target.resync_timestamp.is_empty())
-        .map(|target| (target.arn.clone(), target.resync_timestamp.clone()))
-        .collect();
-    let state_update_needed = roi.replication_status_internal != new_replication_internal
-        || rinfos.replication_resynced()
-        || !target_version_ledger.is_empty();
-    let writeback_mode = replication_status_writeback_mode(state_update_needed);
-
-    match persist_replication_state_if_current(
-        roi,
-        &storage,
-        &obj_lock_guard,
-        ReplicationStatusWriteback {
-            replication_internal: new_replication_internal.as_ref(),
-            target_version_ledger: &target_version_ledger,
-            resync_stamps: &resync_stamps,
-        },
-        writeback_mode,
-        &mut object_info,
-    )
-    .await
-    {
-        Ok(ReplicationStatePersistOutcome::Updated) => {
-            if any_target_offline {
-                disposition = ReplicationAttemptDisposition::PersistedTargetOffline;
+        };
+        let resync_existing = roi.op_type == ReplicationType::ExistingObject && roi.existing_obj_resync.must_resync();
+        let acquired = acquire_object_write_lock(&obj_ns_lock, ReplicationLockTiming::acquire_timeout(), resync_existing).await;
+        let obj_lock_guard = match acquired {
+            Ok(g) => g,
+            Err(e) => {
+                debug!(
+                    event = EVENT_RESYNC_RUNTIME_SKIPPED,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                    bucket = %bucket,
+                    object = %object,
+                    error = %e,
+                    reason = "ns_lock_write_lock_failed",
+                    "Skipping replication object"
+                );
+                send_local_event(EventArgs {
+                    bucket_incarnation_id: roi.notification_bucket_incarnation,
+                    event_name: EventName::ObjectReplicationNotTracked.to_string(),
+                    bucket_name: bucket.clone(),
+                    object: roi.to_object_info(),
+                    user_agent: "Internal: [Replication]".to_string(),
+                    ..Default::default()
+                });
+                let disposition = if resync_existing && matches!(e, rustfs_lock::LockError::Timeout { .. }) {
+                    ReplicationAttemptDisposition::LockBusy
+                } else {
+                    ReplicationAttemptDisposition::Retry
+                };
+                return (roi.replication_state.clone().unwrap_or_default(), disposition);
             }
-        }
-        Ok(ReplicationStatePersistOutcome::Superseded) => {
-            // A tag/retention/legal-hold mutation committed while this
-            // worker was in flight. Its PENDING state is authoritative and
-            // must remain discoverable by the queue/MRF/scanner after a
-            // crash or missed admission. Return that newer state to sync
-            // callers and leave its worker to publish the terminal status.
-            suppress_terminal_publication = true;
-            disposition = ReplicationAttemptDisposition::Superseded;
-            let read_opts = ObjectOptions {
-                version_id: roi.version_id.map(|version_id| version_id.to_string()),
-                ..Default::default()
+        };
+
+        let mut join_set = JoinSet::new();
+        let mut rinfos = ReplicatedInfos {
+            replication_timestamp: Some(OffsetDateTime::now_utc()),
+            targets: Vec::with_capacity(tgt_arns.len()),
+        };
+
+        for arn in tgt_arns {
+            let Some(tgt_client) = ReplicationTargetStore::remote_target_client(&bucket, &arn).await else {
+                // Deliberately debug: this fires once per object per ARN, so a target that
+                // stays unreachable would flood the log from the replication hot path. The
+                // condition is reported once per pass by the site-replication reconciler and
+                // once per rebuild by `update_all_targets`, which is where an operator can act
+                // on it; the FAILED state below preserves retry visibility and the
+                // aggregate result emits the user-visible failure event once.
+                debug!(
+                    event = EVENT_RESYNC_RUNTIME_SKIPPED,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                    bucket = %bucket,
+                    object = %object,
+                    arn = %arn,
+                    reason = "target_client_missing",
+                    "Replication target client unavailable"
+                );
+                rinfos.targets.push(unavailable_object_target_info(roi, &arn));
+                continue;
             };
-            match storage.get_object_info(&bucket, &object, &read_opts).await {
-                Ok(current) => {
-                    object_info = current;
-                    merged_state = object_info.replication_state();
-                    replication_status = merged_state.composite_replication_status();
+
+            let roi_clone = roi.clone();
+            let storage_clone = storage.clone();
+            let is_site_peer = tgt_client.is_site_replication_peer();
+            join_set.spawn(async move {
+                let tgt_info = if roi_clone.op_type == ReplicationType::Object {
+                    roi_clone.replicate_object(storage_clone, tgt_client).await
+                } else {
+                    roi_clone.replicate_all(storage_clone, tgt_client).await
+                };
+                record_replication_scanner_work_outcome_to(
+                    rustfs_scanner_metrics::metrics::global_metrics(),
+                    is_site_peer,
+                    &tgt_info.replication_status,
+                );
+                tgt_info
+            });
+        }
+
+        while let Some(result) = join_set.join_next().await {
+            match result {
+                Ok(tgt_info) => {
+                    rinfos.targets.push(tgt_info);
                 }
-                Err(error) => {
-                    // The CAS result is authoritative: a best-effort refetch
-                    // failure must not turn a superseded task back into a
-                    // retry that can publish the stale generation later.
-                    debug!(
-                        event = EVENT_RESYNC_STATUS_UPDATE_SKIPPED,
+                Err(e) => {
+                    error!(
+                        event = EVENT_RESYNC_TASK_FAILED,
                         component = LOG_COMPONENT_ECSTORE,
                         subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
                         bucket = %bucket,
                         object = %object,
-                        error = %error,
-                        reason = "source_snapshot_refetch_failed_after_superseded",
-                        "Could not refresh source state after skipping stale replication status update"
+                        operation = "replicate_object",
+                        error = %e,
+                        "Replication resync task failed"
                     );
+                    send_local_event(EventArgs {
+                        bucket_incarnation_id: roi.notification_bucket_incarnation,
+                        event_name: EventName::ObjectReplicationNotTracked.to_string(),
+                        bucket_name: bucket.clone(),
+                        object: roi.to_object_info(),
+                        user_agent: "Internal: [Replication]".to_string(),
+                        ..Default::default()
+                    });
                 }
             }
-            debug!(
-                event = EVENT_RESYNC_STATUS_UPDATE_SKIPPED,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                bucket = %bucket,
-                object = %object,
-                reason = "source_replication_snapshot_superseded",
-                "Skipped stale replication status update"
-            );
         }
-        Err(e) => {
-            disposition = ReplicationAttemptDisposition::Retry;
-            suppress_terminal_publication = true;
-            // Persisting the resynced replication status failed. Don't swallow
-            // it silently — the object's on-disk status now disagrees with the
-            // resync result and needs operator visibility (backlog#799 B23).
-            warn!(
-                event = EVENT_RESYNC_TARGET_OPERATION_FAILED,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                bucket = %bucket,
-                object = %object,
-                error = %e,
-                "Failed to persist resynced replication status metadata"
-            );
-        }
-    }
 
-    let publication = replication_terminal_publication(
-        suppress_terminal_publication,
-        state_update_needed,
-        rinfos.replication_status(),
-        roi.replication_status_internal == rinfos.replication_status_internal(),
-    );
+        let version_id = roi.version_id.map(|v| v.to_string());
 
-    if publication.update_transition_stats
-        && let Some(stats) = runtime_sources::replication_stats()
-    {
-        for tgt in &rinfos.targets {
-            if tgt.replication_status != tgt.prev_replication_status {
-                stats
-                    .update(&bucket, tgt, tgt.replication_status.clone(), tgt.prev_replication_status.clone())
-                    .await;
+        let previous_state = roi.replication_state.clone().unwrap_or_default();
+        let mut merged_state = get_replication_state(&rinfos, &previous_state, version_id.clone());
+        let mut replication_status = merged_state.composite_replication_status();
+        let new_replication_internal = merged_state.replication_status_internal.clone();
+        let mut object_info = roi.to_object_info();
+        let any_target_offline = rinfos.targets.iter().any(target_failed_offline);
+        let mut disposition = ReplicationAttemptDisposition::Persisted;
+        let mut suppress_terminal_publication = false;
+        let target_version_ledger: Vec<(String, String)> = rinfos
+            .targets
+            .iter()
+            .filter(|target| !target.is_empty())
+            .filter_map(|target| Some((target.arn.clone(), target.target_version_id.clone()?)))
+            .collect();
+        let resync_stamps: Vec<(String, String)> = rinfos
+            .targets
+            .iter()
+            .filter(|target| !target.is_empty() && !target.resync_timestamp.is_empty())
+            .map(|target| (target.arn.clone(), target.resync_timestamp.clone()))
+            .collect();
+        let state_update_needed = roi.replication_status_internal != new_replication_internal
+            || rinfos.replication_resynced()
+            || !target_version_ledger.is_empty();
+        let writeback_mode = replication_status_writeback_mode(state_update_needed);
+
+        match persist_replication_state_if_current(
+            roi,
+            &storage,
+            &obj_lock_guard,
+            ReplicationStatusWriteback {
+                replication_internal: new_replication_internal.as_ref(),
+                target_version_ledger: &target_version_ledger,
+                resync_stamps: &resync_stamps,
+            },
+            writeback_mode,
+            &mut object_info,
+        )
+        .await
+        {
+            Ok(ReplicationStatePersistOutcome::Updated) => {
+                if any_target_offline {
+                    disposition = ReplicationAttemptDisposition::PersistedTargetOffline;
+                }
+            }
+            Ok(ReplicationStatePersistOutcome::Superseded) => {
+                // A tag/retention/legal-hold mutation committed while this
+                // worker was in flight. Its PENDING state is authoritative and
+                // must remain discoverable by the queue/MRF/scanner after a
+                // crash or missed admission. Return that newer state to sync
+                // callers and leave its worker to publish the terminal status.
+                suppress_terminal_publication = true;
+                disposition = ReplicationAttemptDisposition::Superseded;
+                let read_opts = ObjectOptions {
+                    version_id: roi.version_id.map(|version_id| version_id.to_string()),
+                    ..Default::default()
+                };
+                match storage.get_object_info(&bucket, &object, &read_opts).await {
+                    Ok(current) => {
+                        object_info = current;
+                        merged_state = object_info.replication_state();
+                        replication_status = merged_state.composite_replication_status();
+                    }
+                    Err(error) => {
+                        // The CAS result is authoritative: a best-effort refetch
+                        // failure must not turn a superseded task back into a
+                        // retry that can publish the stale generation later.
+                        debug!(
+                            event = EVENT_RESYNC_STATUS_UPDATE_SKIPPED,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                            bucket = %bucket,
+                            object = %object,
+                            error = %error,
+                            reason = "source_snapshot_refetch_failed_after_superseded",
+                            "Could not refresh source state after skipping stale replication status update"
+                        );
+                    }
+                }
+                debug!(
+                    event = EVENT_RESYNC_STATUS_UPDATE_SKIPPED,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                    bucket = %bucket,
+                    object = %object,
+                    reason = "source_replication_snapshot_superseded",
+                    "Skipped stale replication status update"
+                );
+            }
+            Err(e) => {
+                disposition = ReplicationAttemptDisposition::Retry;
+                suppress_terminal_publication = true;
+                // Persisting the resynced replication status failed. Don't swallow
+                // it silently — the object's on-disk status now disagrees with the
+                // resync result and needs operator visibility (backlog#799 B23).
+                warn!(
+                    event = EVENT_RESYNC_TARGET_OPERATION_FAILED,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                    bucket = %bucket,
+                    object = %object,
+                    error = %e,
+                    "Failed to persist resynced replication status metadata"
+                );
             }
         }
-    }
 
-    if publication.emit_terminal_failure {
-        note_replication_terminal_failure(&bucket, &object, version_id.as_deref(), &rinfos);
-    }
+        let publication = replication_terminal_publication(
+            suppress_terminal_publication,
+            state_update_needed,
+            rinfos.replication_status(),
+            roi.replication_status_internal == rinfos.replication_status_internal(),
+        );
 
-    let event_name = if replication_status == ReplicationStatusType::Completed {
-        EventName::ObjectReplicationComplete.to_string()
-    } else {
-        EventName::ObjectReplicationFailed.to_string()
-    };
-
-    if publication.emit_event {
-        send_local_event(EventArgs {
-            bucket_incarnation_id: roi.notification_bucket_incarnation,
-            event_name,
-            bucket_name: bucket.clone(),
-            object: object_info,
-            user_agent: "Internal: [Replication]".to_string(),
-            ..Default::default()
-        });
-    }
-
-    if publication.update_same_state_failure_stats
-        && let Some(stats) = runtime_sources::replication_stats()
-    {
-        for tgt in &rinfos.targets {
-            if tgt.replication_status != tgt.prev_replication_status {
-                stats
-                    .update(&bucket, tgt, tgt.replication_status.clone(), tgt.prev_replication_status.clone())
-                    .await;
+        if publication.update_transition_stats
+            && let Some(stats) = runtime_sources::replication_stats()
+        {
+            for tgt in &rinfos.targets {
+                if tgt.replication_status != tgt.prev_replication_status {
+                    stats
+                        .update(&bucket, tgt, tgt.replication_status.clone(), tgt.prev_replication_status.clone())
+                        .await;
+                }
             }
         }
-    }
 
-    (merged_state, disposition)
+        if publication.emit_terminal_failure {
+            note_replication_terminal_failure(&bucket, &object, version_id.as_deref(), &rinfos);
+        }
+
+        let event_name = if replication_status == ReplicationStatusType::Completed {
+            EventName::ObjectReplicationComplete.to_string()
+        } else {
+            EventName::ObjectReplicationFailed.to_string()
+        };
+
+        if publication.emit_event {
+            send_local_event(EventArgs {
+                bucket_incarnation_id: roi.notification_bucket_incarnation,
+                event_name,
+                bucket_name: bucket.clone(),
+                object: object_info,
+                user_agent: "Internal: [Replication]".to_string(),
+                ..Default::default()
+            });
+        }
+
+        if publication.update_same_state_failure_stats
+            && let Some(stats) = runtime_sources::replication_stats()
+        {
+            for tgt in &rinfos.targets {
+                if tgt.replication_status != tgt.prev_replication_status {
+                    stats
+                        .update(&bucket, tgt, tgt.replication_status.clone(), tgt.prev_replication_status.clone())
+                        .await;
+                }
+            }
+        }
+
+        (merged_state, disposition)
+    }
+    .boxed()
+    .await
 }
 
 /// Emit the operator-visible record of a replication attempt that ended FAILED.
@@ -4765,85 +4788,119 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
         storage: Arc<S>,
         tgt_client: Arc<TargetClient>,
     ) -> ReplicatedTargetInfo {
-        let bucket = self.bucket.clone();
-        let object = self.name.clone();
+        async move {
+            let bucket = self.bucket.clone();
+            let object = self.name.clone();
 
-        let replication_action = ReplicationAction::All;
-        let mut rinfo = ReplicatedTargetInfo {
-            arn: tgt_client.arn.clone(),
-            size: self.actual_size,
-            replication_action,
-            op_type: self.op_type,
-            replication_status: ReplicationStatusType::Failed,
-            prev_replication_status: self.target_replication_status(&tgt_client.arn),
-            endpoint: tgt_client.endpoint.clone(),
-            secure: tgt_client.secure,
-            ..Default::default()
-        };
-
-        if ReplicationTargetStore::target_is_offline(&tgt_client).await {
-            rinfo.error = Some(TARGET_OFFLINE_ERROR.to_string());
-            // The object is reported FAILED here, so this must be as loud as a
-            // per-object put_object failure or the key never reaches the logs.
-            warn!(
-                event = EVENT_RESYNC_RUNTIME_SKIPPED,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                bucket = %bucket,
-                object = %object,
-                arn = %tgt_client.arn,
-                reason = "target_offline",
-                endpoint = %tgt_client.to_url(),
-                "Skipping replication object target"
-            );
-            send_local_event(EventArgs {
-                bucket_incarnation_id: self.notification_bucket_incarnation,
-                event_name: EventName::ObjectReplicationNotTracked.to_string(),
-                bucket_name: bucket.clone(),
-                object: self.to_object_info(),
-                user_agent: "Internal: [Replication]".to_string(),
+            let replication_action = ReplicationAction::All;
+            let mut rinfo = ReplicatedTargetInfo {
+                arn: tgt_client.arn.clone(),
+                size: self.actual_size,
+                replication_action,
+                op_type: self.op_type,
+                replication_status: ReplicationStatusType::Failed,
+                prev_replication_status: self.target_replication_status(&tgt_client.arn),
+                endpoint: tgt_client.endpoint.clone(),
+                secure: tgt_client.secure,
                 ..Default::default()
-            });
-            return rinfo;
-        }
+            };
 
-        // N2 fail-closed: never PUT SSE-C ciphertext at a target known to drop
-        // the passthrough transport headers, and never trust a convergence HEAD
-        // against such a target — a previous broken replica matches by ETag.
-        let Some(ssec_audit_required) = resolve_ssec_passthrough_gate(self.ssec, &tgt_client, &bucket, &object, &mut rinfo)
-        else {
-            send_local_event(EventArgs {
-                bucket_incarnation_id: self.notification_bucket_incarnation,
-                event_name: EventName::ObjectReplicationNotTracked.to_string(),
-                bucket_name: bucket.clone(),
-                object: self.to_object_info(),
-                user_agent: "Internal: [Replication]".to_string(),
+            if ReplicationTargetStore::target_is_offline(&tgt_client).await {
+                rinfo.error = Some(TARGET_OFFLINE_ERROR.to_string());
+                // The object is reported FAILED here, so this must be as loud as a
+                // per-object put_object failure or the key never reaches the logs.
+                warn!(
+                    event = EVENT_RESYNC_RUNTIME_SKIPPED,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                    bucket = %bucket,
+                    object = %object,
+                    arn = %tgt_client.arn,
+                    reason = "target_offline",
+                    endpoint = %tgt_client.to_url(),
+                    "Skipping replication object target"
+                );
+                send_local_event(EventArgs {
+                    bucket_incarnation_id: self.notification_bucket_incarnation,
+                    event_name: EventName::ObjectReplicationNotTracked.to_string(),
+                    bucket_name: bucket.clone(),
+                    object: self.to_object_info(),
+                    user_agent: "Internal: [Replication]".to_string(),
+                    ..Default::default()
+                });
+                return rinfo;
+            }
+
+            // N2 fail-closed: never PUT SSE-C ciphertext at a target known to drop
+            // the passthrough transport headers, and never trust a convergence HEAD
+            // against such a target — a previous broken replica matches by ETag.
+            let Some(ssec_audit_required) = resolve_ssec_passthrough_gate(self.ssec, &tgt_client, &bucket, &object, &mut rinfo)
+            else {
+                send_local_event(EventArgs {
+                    bucket_incarnation_id: self.notification_bucket_incarnation,
+                    event_name: EventName::ObjectReplicationNotTracked.to_string(),
+                    bucket_name: bucket.clone(),
+                    object: self.to_object_info(),
+                    user_agent: "Internal: [Replication]".to_string(),
+                    ..Default::default()
+                });
+                return rinfo;
+            };
+
+            let versioned = ReplicationVersioningStore::prefix_enabled(&bucket, &object).await;
+            let version_suspended = ReplicationVersioningStore::prefix_suspended(&bucket, &object).await;
+
+            let obj_opts = ObjectOptions {
+                version_id: self.version_id.map(|v| v.to_string()),
+                version_suspended,
+                versioned,
+                replication_request: true,
+                // SSE-C passthrough reads the stored ciphertext verbatim; the
+                // decrypting reader cannot serve it (no customer key server-side).
+                raw_data_movement_read: self.ssec,
                 ..Default::default()
-            });
-            return rinfo;
-        };
+            };
 
-        let versioned = ReplicationVersioningStore::prefix_enabled(&bucket, &object).await;
-        let version_suspended = ReplicationVersioningStore::prefix_suspended(&bucket, &object).await;
+            let mut gr = match storage
+                .get_object_reader(&bucket, &object, None, HeaderMap::new(), &obj_opts)
+                .await
+            {
+                Ok(gr) => gr,
+                Err(e) => {
+                    if !(is_err_object_not_found(&e) || is_err_version_not_found(&e)) {
+                        debug!(
+                            event = EVENT_RESYNC_RUNTIME_SKIPPED,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                            bucket = %bucket,
+                            object = %object,
+                            arn = %tgt_client.arn,
+                            error = %e,
+                            reason = "object_reader_unavailable",
+                            "Skipping replication object target"
+                        );
 
-        let obj_opts = ObjectOptions {
-            version_id: self.version_id.map(|v| v.to_string()),
-            version_suspended,
-            versioned,
-            replication_request: true,
-            // SSE-C passthrough reads the stored ciphertext verbatim; the
-            // decrypting reader cannot serve it (no customer key server-side).
-            raw_data_movement_read: self.ssec,
-            ..Default::default()
-        };
+                        send_local_event(EventArgs {
+                            bucket_incarnation_id: self.notification_bucket_incarnation,
+                            event_name: EventName::ObjectReplicationNotTracked.to_string(),
+                            bucket_name: bucket.clone(),
+                            object: self.to_object_info(),
+                            user_agent: "Internal: [Replication]".to_string(),
+                            ..Default::default()
+                        });
+                    }
 
-        let mut gr = match storage
-            .get_object_reader(&bucket, &object, None, HeaderMap::new(), &obj_opts)
-            .await
-        {
-            Ok(gr) => gr,
-            Err(e) => {
-                if !(is_err_object_not_found(&e) || is_err_version_not_found(&e)) {
+                    return rinfo;
+                }
+            };
+
+            let object_info = gr.object_info.clone();
+
+            rinfo.prev_replication_status = object_info.target_replication_status(&tgt_client.arn);
+
+            let size = match object_info.get_actual_size() {
+                Ok(size) => size,
+                Err(e) => {
                     debug!(
                         event = EVENT_RESYNC_RUNTIME_SKIPPED,
                         component = LOG_COMPONENT_ECSTORE,
@@ -4852,31 +4909,25 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
                         object = %object,
                         arn = %tgt_client.arn,
                         error = %e,
-                        reason = "object_reader_unavailable",
+                        reason = "actual_size_unavailable",
                         "Skipping replication object target"
                     );
-
                     send_local_event(EventArgs {
                         bucket_incarnation_id: self.notification_bucket_incarnation,
                         event_name: EventName::ObjectReplicationNotTracked.to_string(),
                         bucket_name: bucket.clone(),
-                        object: self.to_object_info(),
+                        object: object_info,
                         user_agent: "Internal: [Replication]".to_string(),
                         ..Default::default()
                     });
+                    return rinfo;
                 }
+            };
+            // SSE-C passthrough sends the stored ciphertext; the wire length is
+            // the stored size while rinfo keeps the logical size for metering.
+            let transfer_size = if self.ssec { object_info.size } else { size };
 
-                return rinfo;
-            }
-        };
-
-        let object_info = gr.object_info.clone();
-
-        rinfo.prev_replication_status = object_info.target_replication_status(&tgt_client.arn);
-
-        let size = match object_info.get_actual_size() {
-            Ok(size) => size,
-            Err(e) => {
+            if tgt_client.bucket.is_empty() {
                 debug!(
                     event = EVENT_RESYNC_RUNTIME_SKIPPED,
                     component = LOG_COMPONENT_ECSTORE,
@@ -4884,8 +4935,7 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
                     bucket = %bucket,
                     object = %object,
                     arn = %tgt_client.arn,
-                    error = %e,
-                    reason = "actual_size_unavailable",
+                    reason = "target_bucket_empty",
                     "Skipping replication object target"
                 );
                 send_local_event(EventArgs {
@@ -4898,114 +4948,120 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
                 });
                 return rinfo;
             }
-        };
-        // SSE-C passthrough sends the stored ciphertext; the wire length is
-        // the stored size while rinfo keeps the logical size for metering.
-        let transfer_size = if self.ssec { object_info.size } else { size };
 
-        if tgt_client.bucket.is_empty() {
-            debug!(
-                event = EVENT_RESYNC_RUNTIME_SKIPPED,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                bucket = %bucket,
-                object = %object,
-                arn = %tgt_client.arn,
-                reason = "target_bucket_empty",
-                "Skipping replication object target"
-            );
-            send_local_event(EventArgs {
-                bucket_incarnation_id: self.notification_bucket_incarnation,
-                event_name: EventName::ObjectReplicationNotTracked.to_string(),
-                bucket_name: bucket.clone(),
-                object: object_info,
-                user_agent: "Internal: [Replication]".to_string(),
-                ..Default::default()
-            });
-            return rinfo;
-        }
-
-        let mut replication_action = replication_action;
-        match head_object_for_worker(tgt_client.as_ref(), &tgt_client.bucket, &object, self.version_id.map(|v| v.to_string()))
-            .await
-        {
-            Ok(oi) => {
-                replication_action = replication_action_for_target_head(&object_info, &oi, self.op_type);
-                if replication_action == ReplicationAction::None {
-                    // An SSE-C replica only counts as converged when the same
-                    // HEAD proves its decryption material survived; a broken
-                    // ciphertext copy from an earlier attempt matches by ETag.
-                    if ssec_audit_required && !settle_ssec_passthrough_evidence(&oi, &tgt_client, &bucket, &object, &mut rinfo) {
+            let mut replication_action = replication_action;
+            match head_object_for_worker(tgt_client.as_ref(), &tgt_client.bucket, &object, self.version_id.map(|v| v.to_string()))
+                .await
+            {
+                Ok(oi) => {
+                    replication_action = replication_action_for_target_head(&object_info, &oi, self.op_type);
+                    if replication_action == ReplicationAction::None {
+                        // An SSE-C replica only counts as converged when the same
+                        // HEAD proves its decryption material survived; a broken
+                        // ciphertext copy from an earlier attempt matches by ETag.
+                        if ssec_audit_required
+                            && !settle_ssec_passthrough_evidence(&oi, &tgt_client, &bucket, &object, &mut rinfo)
+                        {
+                            return rinfo;
+                        }
+                        rinfo.replication_status = ReplicationStatusType::Completed;
+                        rinfo.replication_resynced = true;
+                        rinfo.replication_action = ReplicationAction::None;
+                        rinfo.size = size;
                         return rinfo;
                     }
-                    rinfo.replication_status = ReplicationStatusType::Completed;
-                    rinfo.replication_resynced = true;
-                    rinfo.replication_action = ReplicationAction::None;
-                    rinfo.size = size;
-                    return rinfo;
                 }
-            }
-            Err(e) => {
-                let ledger_version_id = ledger_target_version_id(&object_info.user_defined, &tgt_client.arn);
-                // A fresh write has no replica to find by content: an older
-                // generation with the same bytes would be mistaken for one.
-                // Only the ledger (a lost response of this very version) and
-                // the AWS-style format fallback apply here.
-                let identity = replica_identity(&object_info);
-                if let Some(fallback) = replica_head_fallback(
-                    &tgt_client,
-                    ReplicaSource {
-                        bucket: &bucket,
-                        object: &object,
-                        version_id: self.version_id,
-                        identity,
-                        ledger_version_id: ledger_version_id.as_deref(),
-                    },
-                    None,
-                    &e,
-                )
-                .await
-                {
-                    match fallback {
-                        Ok(Some(located)) if located_replica_matches(identity.as_ref(), &located) => {
-                            if ssec_audit_required
-                                && !settle_ssec_passthrough_evidence(&located.head, &tgt_client, &bucket, &object, &mut rinfo)
-                            {
+                Err(e) => {
+                    let ledger_version_id = ledger_target_version_id(&object_info.user_defined, &tgt_client.arn);
+                    // A fresh write has no replica to find by content: an older
+                    // generation with the same bytes would be mistaken for one.
+                    // Only the ledger (a lost response of this very version) and
+                    // the AWS-style format fallback apply here.
+                    let identity = replica_identity(&object_info);
+                    if let Some(fallback) = replica_head_fallback(
+                        &tgt_client,
+                        ReplicaSource {
+                            bucket: &bucket,
+                            object: &object,
+                            version_id: self.version_id,
+                            identity,
+                            ledger_version_id: ledger_version_id.as_deref(),
+                        },
+                        None,
+                        &e,
+                    )
+                    .await
+                    {
+                        match fallback {
+                            Ok(Some(located)) if located_replica_matches(identity.as_ref(), &located) => {
+                                if ssec_audit_required
+                                    && !settle_ssec_passthrough_evidence(&located.head, &tgt_client, &bucket, &object, &mut rinfo)
+                                {
+                                    return rinfo;
+                                }
+                                if let Some(assigned) = drifted_replica_version_id(&located, self.version_id)
+                                    && ledger_version_id.as_deref() != Some(assigned)
+                                {
+                                    rinfo.target_version_id = Some(assigned.to_string());
+                                }
+                                rinfo.replication_status = ReplicationStatusType::Completed;
+                                rinfo.replication_resynced = true;
+                                rinfo.replication_action = ReplicationAction::None;
+                                rinfo.size = size;
                                 return rinfo;
                             }
-                            if let Some(assigned) = drifted_replica_version_id(&located, self.version_id)
-                                && ledger_version_id.as_deref() != Some(assigned)
-                            {
-                                rinfo.target_version_id = Some(assigned.to_string());
+                            Ok(_) => {}
+                            Err(e2) => {
+                                record_head405_retry_if_applicable(&bucket, e2.as_ref()).await;
+                                rinfo.error = Some(e2.to_string());
+                                warn!(
+                                    event = EVENT_RESYNC_TARGET_OPERATION_FAILED,
+                                    component = LOG_COMPONENT_ECSTORE,
+                                    subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                                    bucket = %bucket,
+                                    object = %object,
+                                    arn = %tgt_client.arn,
+                                    operation = "head_object_fallback",
+                                    error = %e2,
+                                    "Replication target operation failed"
+                                );
+                                return rinfo;
                             }
-                            rinfo.replication_status = ReplicationStatusType::Completed;
-                            rinfo.replication_resynced = true;
-                            rinfo.replication_action = ReplicationAction::None;
-                            rinfo.size = size;
-                            return rinfo;
                         }
-                        Ok(_) => {}
-                        Err(e2) => {
-                            record_head405_retry_if_applicable(&bucket, e2.as_ref()).await;
-                            rinfo.error = Some(e2.to_string());
-                            warn!(
-                                event = EVENT_RESYNC_TARGET_OPERATION_FAILED,
-                                component = LOG_COMPONENT_ECSTORE,
-                                subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                                bucket = %bucket,
-                                object = %object,
-                                arn = %tgt_client.arn,
-                                operation = "head_object_fallback",
-                                error = %e2,
-                                "Replication target operation failed"
-                            );
-                            return rinfo;
-                        }
+                    } else if head_object_not_found(&e) {
+                        // Object not on target yet → fall through to PUT.
+                    } else {
+                        record_head405_retry_if_applicable(&bucket, e.as_ref()).await;
+                        rinfo.error = Some(e.to_string());
+                        warn!(
+                            event = EVENT_RESYNC_TARGET_OPERATION_FAILED,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                            bucket = %bucket,
+                            object = %object,
+                            arn = %tgt_client.arn,
+                            operation = "head_object",
+                            error = %e,
+                            "Replication target operation failed"
+                        );
+                        return rinfo;
                     }
-                } else if head_object_not_found(&e) {
-                    // Object not on target yet → fall through to PUT.
-                } else {
-                    record_head405_retry_if_applicable(&bucket, e.as_ref()).await;
+                }
+            }
+
+            rinfo.replication_status = ReplicationStatusType::Completed;
+            rinfo.replication_resynced = true;
+            rinfo.size = size;
+            rinfo.replication_action = replication_action;
+
+            let (put_opts, is_multipart) = match replication_put_object_options_for_target(&tgt_client, &object_info) {
+                Ok((put_opts, is_mp)) => (put_opts, is_mp),
+                Err(e) => {
+                    // Unsupported source metadata (e.g. managed SSE) is a fail-closed
+                    // condition: report FAILED so the composite status and the
+                    // OperationFailedReplication event reflect that nothing reached
+                    // the target, instead of leaking the optimistic Completed above.
+                    rinfo.replication_status = ReplicationStatusType::Failed;
                     rinfo.error = Some(e.to_string());
                     warn!(
                         event = EVENT_RESYNC_TARGET_OPERATION_FAILED,
@@ -5014,38 +5070,37 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
                         bucket = %bucket,
                         object = %object,
                         arn = %tgt_client.arn,
-                        operation = "head_object",
+                        operation = "build_put_options",
                         error = %e,
                         "Replication target operation failed"
                     );
+                    send_local_event(EventArgs {
+                        bucket_incarnation_id: self.notification_bucket_incarnation,
+                        event_name: EventName::ObjectReplicationNotTracked.to_string(),
+                        bucket_name: bucket.clone(),
+                        object: object_info,
+                        user_agent: "Internal: [Replication]".to_string(),
+                        ..Default::default()
+                    });
                     return rinfo;
                 }
-            }
-        }
+            };
 
-        rinfo.replication_status = ReplicationStatusType::Completed;
-        rinfo.replication_resynced = true;
-        rinfo.size = size;
-        rinfo.replication_action = replication_action;
-
-        let (put_opts, is_multipart) = match replication_put_object_options_for_target(&tgt_client, &object_info) {
-            Ok((put_opts, is_mp)) => (put_opts, is_mp),
-            Err(e) => {
-                // Unsupported source metadata (e.g. managed SSE) is a fail-closed
-                // condition: report FAILED so the composite status and the
-                // OperationFailedReplication event reflect that nothing reached
-                // the target, instead of leaking the optimistic Completed above.
+            if let Some(reason) = replication_single_put_size_error(is_multipart, transfer_size, object_info.etag.as_deref()) {
+                drop(gr);
                 rinfo.replication_status = ReplicationStatusType::Failed;
-                rinfo.error = Some(e.to_string());
+                rinfo.error = Some(reason.clone());
                 warn!(
                     event = EVENT_RESYNC_TARGET_OPERATION_FAILED,
                     component = LOG_COMPONENT_ECSTORE,
                     subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
                     bucket = %bucket,
-                    object = %object,
+                    target_bucket = %tgt_client.bucket,
                     arn = %tgt_client.arn,
-                    operation = "build_put_options",
-                    error = %e,
+                    object = %object,
+                    operation = "put_object",
+                    transfer_size = transfer_size,
+                    error = %reason,
                     "Replication target operation failed"
                 );
                 send_local_event(EventArgs {
@@ -5058,104 +5113,84 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
                 });
                 return rinfo;
             }
-        };
 
-        if let Some(reason) = replication_single_put_size_error(is_multipart, transfer_size, object_info.etag.as_deref()) {
-            drop(gr);
-            rinfo.replication_status = ReplicationStatusType::Failed;
-            rinfo.error = Some(reason.clone());
-            warn!(
-                event = EVENT_RESYNC_TARGET_OPERATION_FAILED,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                bucket = %bucket,
-                target_bucket = %tgt_client.bucket,
-                arn = %tgt_client.arn,
-                object = %object,
-                operation = "put_object",
-                transfer_size = transfer_size,
-                error = %reason,
-                "Replication target operation failed"
-            );
-            send_local_event(EventArgs {
-                bucket_incarnation_id: self.notification_bucket_incarnation,
-                event_name: EventName::ObjectReplicationNotTracked.to_string(),
-                bucket_name: bucket.clone(),
-                object: object_info,
-                user_agent: "Internal: [Replication]".to_string(),
-                ..Default::default()
-            });
-            return rinfo;
-        }
-
-        let source_version_id = self.version_id;
-        let assigned_version_id = if is_multipart {
-            replicate_object_with_multipart(MultipartReplicationContext {
-                storage: storage.clone(),
-                cli: tgt_client.clone(),
-                src_bucket: &bucket,
-                dst_bucket: &tgt_client.bucket,
-                object: &object,
-                object_info: &object_info,
-                obj_opts: &obj_opts,
-                arn: &rinfo.arn,
-                put_opts,
-                full_stream: Some(gr.stream),
-            })
-            .await
-        } else {
-            gr.stream = wrap_with_bandwidth_monitor(gr.stream, &put_opts, &bucket, &rinfo.arn);
-            let byte_stream = async_read_to_bytestream(gr.stream);
-            tgt_client
-                .put_object(&tgt_client.bucket, &object, transfer_size, byte_stream, &put_opts)
-                .await
-                .map_err(|e| std::io::Error::other(e.to_string()))
-                .and_then(|response| {
-                    audit_target_version_identity(
-                        &tgt_client,
-                        &put_opts.internal.source_version_id,
-                        response.version_id.as_deref(),
-                    );
-                    verify_single_part_replica(&object_info, &response, obj_opts.raw_data_movement_read)
-                        .map(|()| response.version_id)
+            let source_version_id = self.version_id;
+            let assigned_version_id = if is_multipart {
+                replicate_object_with_multipart(MultipartReplicationContext {
+                    storage: storage.clone(),
+                    cli: tgt_client.clone(),
+                    src_bucket: &bucket,
+                    dst_bucket: &tgt_client.bucket,
+                    object: &object,
+                    object_info: &object_info,
+                    obj_opts: &obj_opts,
+                    arn: &rinfo.arn,
+                    put_opts,
+                    full_stream: Some(gr.stream),
                 })
-        };
-        let assigned_version_id = match assigned_version_id {
-            Ok(assigned_version_id) => assigned_version_id,
-            Err(err) => {
-                rinfo.replication_status = ReplicationStatusType::Failed;
-                rinfo.error = Some(err.to_string());
-                warn!(
-                    event = EVENT_RESYNC_TARGET_OPERATION_FAILED,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                    bucket = %bucket,
-                    target_bucket = %tgt_client.bucket,
-                    arn = %tgt_client.arn,
-                    object = %object,
-                    operation = "put_object",
-                    error = ?err,
-                    "Replication target operation failed"
-                );
+                .await
+            } else {
+                gr.stream = wrap_with_bandwidth_monitor(gr.stream, &put_opts, &bucket, &rinfo.arn);
+                let byte_stream = async_read_to_bytestream(gr.stream);
+                tgt_client
+                    .put_object(&tgt_client.bucket, &object, transfer_size, byte_stream, &put_opts)
+                    .await
+                    .map_err(|e| std::io::Error::other(e.to_string()))
+                    .and_then(|response| {
+                        audit_target_version_identity(
+                            &tgt_client,
+                            &put_opts.internal.source_version_id,
+                            response.version_id.as_deref(),
+                        );
+                        verify_single_part_replica(&object_info, &response, obj_opts.raw_data_movement_read)
+                            .map(|()| response.version_id)
+                    })
+            };
+            let assigned_version_id = match assigned_version_id {
+                Ok(assigned_version_id) => assigned_version_id,
+                Err(err) => {
+                    rinfo.replication_status = ReplicationStatusType::Failed;
+                    rinfo.error = Some(err.to_string());
+                    warn!(
+                        event = EVENT_RESYNC_TARGET_OPERATION_FAILED,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                        bucket = %bucket,
+                        target_bucket = %tgt_client.bucket,
+                        arn = %tgt_client.arn,
+                        object = %object,
+                        operation = "put_object",
+                        error = ?err,
+                        "Replication target operation failed"
+                    );
 
-                mark_replication_target_offline_if_needed(&tgt_client, &err).await;
+                    mark_replication_target_offline_if_needed(&tgt_client, &err).await;
+                    return rinfo;
+                }
+            };
+            rinfo.target_version_id = assigned_target_version_id(assigned_version_id, source_version_id);
+
+            // First SSE-C passthrough PUT against this target: verify the replica
+            // kept its decryption material before reporting COMPLETED.
+            if ssec_audit_required
+                && !audit_ssec_passthrough_replica(
+                    &tgt_client,
+                    &bucket,
+                    &object,
+                    self.version_id.map(|v| v.to_string()),
+                    &mut rinfo,
+                )
+                .await
+            {
                 return rinfo;
             }
-        };
-        rinfo.target_version_id = assigned_target_version_id(assigned_version_id, source_version_id);
 
-        // First SSE-C passthrough PUT against this target: verify the replica
-        // kept its decryption material before reporting COMPLETED.
-        if ssec_audit_required
-            && !audit_ssec_passthrough_replica(&tgt_client, &bucket, &object, self.version_id.map(|v| v.to_string()), &mut rinfo)
-                .await
-        {
-            return rinfo;
+            rinfo.replication_status = ReplicationStatusType::Completed;
+
+            rinfo
         }
-
-        rinfo.replication_status = ReplicationStatusType::Completed;
-
-        rinfo
+        .boxed()
+        .await
     }
 
     async fn replicate_all<S: ReplicationStorage>(&self, storage: Arc<S>, tgt_client: Arc<TargetClient>) -> ReplicatedTargetInfo {

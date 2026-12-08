@@ -50,6 +50,7 @@ use super::replication_storage_boundary::{
 use super::replication_target_boundary::{BucketTargetError, ReplicationTargetStore, replication_object_is_ssec_encrypted};
 use super::replication_versioning_boundary::ReplicationVersioningStore;
 use super::runtime_boundary as runtime_sources;
+use futures::FutureExt as _;
 use futures_util::stream::{self, StreamExt};
 use metrics::{counter, histogram};
 use rustfs_utils::hash::HashAlgorithm;
@@ -2411,12 +2412,11 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
         let cancel_token = CancellationToken::new();
         if resyncer.register_cancel_token(&opts, cancel_token.clone()).await {
             tokio::spawn(async move {
-                Box::pin(
-                    resyncer
-                        .clone()
-                        .resync_bucket(cancel_token, storage, recovering, opts.clone()),
-                )
-                .await;
+                resyncer
+                    .clone()
+                    .resync_bucket(cancel_token, storage, recovering, opts.clone())
+                    .boxed()
+                    .await;
                 resyncer.clear_cancel_token(&opts).await;
             });
         }
@@ -2573,7 +2573,7 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
             let storage = self.storage.clone();
             tokio::spawn(async move {
                 if resync.register_cancel_token(&opts, ctx.clone()).await {
-                    Box::pin(resync.clone().resync_bucket(ctx, storage, true, opts.clone())).await;
+                    resync.clone().resync_bucket(ctx, storage, true, opts.clone()).boxed().await;
                     resync.clear_cancel_token(&opts).await;
                 }
             });

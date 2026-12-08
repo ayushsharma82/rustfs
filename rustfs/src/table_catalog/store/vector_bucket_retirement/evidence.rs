@@ -612,60 +612,62 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             .0)
     }
 
-    pub(super) async fn index_bucket_catalog_sources(
-        &self,
-        bucket: &BucketHandle,
-        fence: &TableCatalogObjectMutationFence,
-    ) -> TableCatalogStoreResult<IndexedBucketCatalog> {
-        self.require_bucket_retirement_identity(bucket)?;
-        fence.ensure_held()?;
-        self.backend.revalidate_bucket_handle(bucket).await?;
-        let collected = self.collect_bucket_catalog_sources(bucket, fence).await?;
-        let mut raw_objects = BTreeMap::new();
-        for (key, object) in collected {
-            if object.data.len() > VECTOR_BUCKET_RETIREMENT_PAGE_MAX_BYTES {
-                return Err(maintenance_error("Catalog source exceeds its original record limit"));
+    pub(super) fn index_bucket_catalog_sources<'a>(
+        &'a self,
+        bucket: &'a BucketHandle,
+        fence: &'a TableCatalogObjectMutationFence,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<IndexedBucketCatalog>> {
+        Box::pin(async move {
+            self.require_bucket_retirement_identity(bucket)?;
+            fence.ensure_held()?;
+            self.backend.revalidate_bucket_handle(bucket).await?;
+            let collected = self.collect_bucket_catalog_sources(bucket, fence).await?;
+            let mut raw_objects = BTreeMap::new();
+            for (key, object) in collected {
+                if object.data.len() > VECTOR_BUCKET_RETIREMENT_PAGE_MAX_BYTES {
+                    return Err(maintenance_error("Catalog source exceeds its original record limit"));
+                }
+                raw_objects.insert(key, object);
             }
-            raw_objects.insert(key, object);
-        }
-        let mut targets_in_order = Vec::with_capacity(raw_objects.len());
-        let mut classified_by_key = BTreeMap::new();
-        let mut by_resource: BTreeMap<(String, String, String), IndexedRetiredResource> = BTreeMap::new();
-        let mut snapshot_cache = BTreeMap::new();
-        for (key, object) in &raw_objects {
-            let (target, details) = self
-                .classify_catalog_source_with_raw(bucket, key, object, Some(&raw_objects), Some(&mut snapshot_cache), fence)
-                .await?;
-            if let (Some(owner), Some((snapshot, source))) = (target.resource.as_ref(), details) {
-                let entry = by_resource
-                    .entry(resource_key(owner))
-                    .or_insert_with(|| IndexedRetiredResource {
-                        snapshot,
-                        items: Vec::new(),
-                        dependencies_by_key: BTreeMap::new(),
-                    });
-                visit_source_dependencies(&source, |dependency| {
-                    if dependency.object_key != *key {
-                        entry
-                            .dependencies_by_key
-                            .entry(dependency.object_key.clone())
-                            .or_default()
-                            .push(dependency.clone());
-                    }
-                    Ok(())
-                })?;
-                entry.items.push((target.clone(), source));
+            let mut targets_in_order = Vec::with_capacity(raw_objects.len());
+            let mut classified_by_key = BTreeMap::new();
+            let mut by_resource: BTreeMap<(String, String, String), IndexedRetiredResource> = BTreeMap::new();
+            let mut snapshot_cache = BTreeMap::new();
+            for (key, object) in &raw_objects {
+                let (target, details) = self
+                    .classify_catalog_source_with_raw(bucket, key, object, Some(&raw_objects), Some(&mut snapshot_cache), fence)
+                    .await?;
+                if let (Some(owner), Some((snapshot, source))) = (target.resource.as_ref(), details) {
+                    let entry = by_resource
+                        .entry(resource_key(owner))
+                        .or_insert_with(|| IndexedRetiredResource {
+                            snapshot,
+                            items: Vec::new(),
+                            dependencies_by_key: BTreeMap::new(),
+                        });
+                    visit_source_dependencies(&source, |dependency| {
+                        if dependency.object_key != *key {
+                            entry
+                                .dependencies_by_key
+                                .entry(dependency.object_key.clone())
+                                .or_default()
+                                .push(dependency.clone());
+                        }
+                        Ok(())
+                    })?;
+                    entry.items.push((target.clone(), source));
+                }
+                classified_by_key.insert(key.clone(), target.clone());
+                targets_in_order.push(target);
             }
-            classified_by_key.insert(key.clone(), target.clone());
-            targets_in_order.push(target);
-        }
-        self.backend.revalidate_bucket_handle(bucket).await?;
-        fence.ensure_held()?;
-        Ok(IndexedBucketCatalog {
-            raw_objects,
-            targets_in_order,
-            classified_by_key,
-            by_resource,
+            self.backend.revalidate_bucket_handle(bucket).await?;
+            fence.ensure_held()?;
+            Ok(IndexedBucketCatalog {
+                raw_objects,
+                targets_in_order,
+                classified_by_key,
+                by_resource,
+            })
         })
     }
 }
@@ -1493,98 +1495,100 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         Ok(facts)
     }
 
-    pub(super) async fn prepare_bucket_retirement_resource_proof_indexed(
-        &self,
-        bucket: &BucketHandle,
-        resource: &VectorMaintenanceResourceV1,
+    pub(super) fn prepare_bucket_retirement_resource_proof_indexed<'a>(
+        &'a self,
+        bucket: &'a BucketHandle,
+        resource: &'a VectorMaintenanceResourceV1,
         retirement_id: Uuid,
-        index: &IndexedBucketCatalog,
-        fence: &TableCatalogObjectMutationFence,
-    ) -> TableCatalogStoreResult<VectorCatalogRetiredResourceProofV1> {
-        self.require_bucket_retirement_identity(bucket)?;
-        resource.validate()?;
-        if resource.bucket.to_handle()? != *bucket || retirement_id.is_nil() {
-            return Err(maintenance_error("proof complete bucket identity mismatch"));
-        }
-        let resource_index = index
-            .by_resource
-            .get(&resource_key(resource))
-            .ok_or_else(|| evidence_error("resource lacks its complete logical deletion record"))?;
-        let completed_retirements = self.bucket_verify_deleted_data_indexed(resource_index, index, fence)?;
-        let published_by_id: BTreeMap<Uuid, VectorRetirementAuthorizationV1> = completed_retirements
-            .iter()
-            .map(|(id, (_, auth, _, _))| (*id, auth.clone()))
-            .collect();
-        let mut facts =
-            self.collect_resource_facts_indexed(resource_index, &completed_retirements, &published_by_id, index, fence)?;
-        let mut lengths = Vec::with_capacity(facts.len());
-        for fact in &facts {
-            fact.validate()?;
-            let length = fact_bytes(fact)?;
-            if length > PROOF_PAGE_BODY_BUDGET {
-                return Err(maintenance_error("single proof fact exceeds its bounded page budget"));
+        index: &'a IndexedBucketCatalog,
+        fence: &'a TableCatalogObjectMutationFence,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<VectorCatalogRetiredResourceProofV1>> {
+        Box::pin(async move {
+            self.require_bucket_retirement_identity(bucket)?;
+            resource.validate()?;
+            if resource.bucket.to_handle()? != *bucket || retirement_id.is_nil() {
+                return Err(maintenance_error("proof complete bucket identity mismatch"));
             }
-            lengths.push((fact.order(), length));
-        }
-        let mut indices: Vec<usize> = (0..facts.len()).collect();
-        indices.sort_by(|&left, &right| lengths[left].0.cmp(&lengths[right].0));
-        for pair in indices.windows(2) {
-            if lengths[pair[0]].0 == lengths[pair[1]].0 {
-                return Err(evidence_error("duplicate proof fact identity"));
+            let resource_index = index
+                .by_resource
+                .get(&resource_key(resource))
+                .ok_or_else(|| evidence_error("resource lacks its complete logical deletion record"))?;
+            let completed_retirements = self.bucket_verify_deleted_data_indexed(resource_index, index, fence)?;
+            let published_by_id: BTreeMap<Uuid, VectorRetirementAuthorizationV1> = completed_retirements
+                .iter()
+                .map(|(id, (_, auth, _, _))| (*id, auth.clone()))
+                .collect();
+            let mut facts =
+                self.collect_resource_facts_indexed(resource_index, &completed_retirements, &published_by_id, index, fence)?;
+            let mut lengths = Vec::with_capacity(facts.len());
+            for fact in &facts {
+                fact.validate()?;
+                let length = fact_bytes(fact)?;
+                if length > PROOF_PAGE_BODY_BUDGET {
+                    return Err(maintenance_error("single proof fact exceeds its bounded page budget"));
+                }
+                lengths.push((fact.order(), length));
             }
-        }
-        let mut sorted_facts = Vec::with_capacity(facts.len());
-        let mut sorted_lengths = Vec::with_capacity(facts.len());
-        let mut raw_slots: Vec<Option<Fact>> = facts.drain(..).map(Some).collect();
-        for idx in indices {
-            let fact = raw_slots[idx]
-                .take()
-                .ok_or_else(|| maintenance_error("proof fact permutation failed"))?;
-            sorted_facts.push(fact);
-            sorted_lengths.push(lengths[idx].1);
-        }
-        let count = u64::try_from(sorted_facts.len()).map_err(|_| maintenance_error("proof count overflow"))?;
-        let proof_id = Uuid::new_v4();
-        let binding = VectorBucketBindingV1::from_handle(bucket)?;
-        let mut digest = CatalogRetirementProofDigest::new(&binding, resource, retirement_id, proof_id, count)?;
-        for fact in &sorted_facts {
-            digest.push(fact)?;
-        }
-        let proof_sha256 = digest.finish()?;
-        let page_chunks = paginate_sorted_proof_facts(sorted_facts, &sorted_lengths)?;
-        let pages = u32::try_from(page_chunks.len()).map_err(|_| maintenance_error("proof page count overflow"))?;
-        let mut next_page = None;
-        for (ordinal, (first_fact_ordinal, page_facts)) in page_chunks.into_iter().enumerate().rev() {
-            let page_id = Uuid::new_v4();
-            let page_ordinal = u32::try_from(ordinal).map_err(|_| maintenance_error("proof page ordinal overflow"))?;
-            let page = VectorCatalogRetiredResourceProofPageV1 {
-                version: 1,
-                bucket: binding.clone(),
-                retirement_id,
+            let mut indices: Vec<usize> = (0..facts.len()).collect();
+            indices.sort_by(|&left, &right| lengths[left].0.cmp(&lengths[right].0));
+            for pair in indices.windows(2) {
+                if lengths[pair[0]].0 == lengths[pair[1]].0 {
+                    return Err(evidence_error("duplicate proof fact identity"));
+                }
+            }
+            let mut sorted_facts = Vec::with_capacity(facts.len());
+            let mut sorted_lengths = Vec::with_capacity(facts.len());
+            let mut raw_slots: Vec<Option<Fact>> = facts.drain(..).map(Some).collect();
+            for idx in indices {
+                let fact = raw_slots[idx]
+                    .take()
+                    .ok_or_else(|| maintenance_error("proof fact permutation failed"))?;
+                sorted_facts.push(fact);
+                sorted_lengths.push(lengths[idx].1);
+            }
+            let count = u64::try_from(sorted_facts.len()).map_err(|_| maintenance_error("proof count overflow"))?;
+            let proof_id = Uuid::new_v4();
+            let binding = VectorBucketBindingV1::from_handle(bucket)?;
+            let mut digest = CatalogRetirementProofDigest::new(&binding, resource, retirement_id, proof_id, count)?;
+            for fact in &sorted_facts {
+                digest.push(fact)?;
+            }
+            let proof_sha256 = digest.finish()?;
+            let page_chunks = paginate_sorted_proof_facts(sorted_facts, &sorted_lengths)?;
+            let pages = u32::try_from(page_chunks.len()).map_err(|_| maintenance_error("proof page count overflow"))?;
+            let mut next_page = None;
+            for (ordinal, (first_fact_ordinal, page_facts)) in page_chunks.into_iter().enumerate().rev() {
+                let page_id = Uuid::new_v4();
+                let page_ordinal = u32::try_from(ordinal).map_err(|_| maintenance_error("proof page ordinal overflow"))?;
+                let page = VectorCatalogRetiredResourceProofPageV1 {
+                    version: 1,
+                    bucket: binding.clone(),
+                    retirement_id,
+                    resource: resource.clone(),
+                    proof_id,
+                    page_id,
+                    page_ordinal,
+                    page_count: pages,
+                    first_fact_ordinal,
+                    total_fact_count: count,
+                    proof_sha256: proof_sha256.clone(),
+                    next_page: next_page.take(),
+                    facts: page_facts,
+                };
+                let path = self
+                    .paths
+                    .vector_bucket_retirement_proof_path(bucket, retirement_id, proof_id, page_id)?;
+                next_page = Some((&self.write_bucket_retirement_record(&path, None, &page, fence).await?).into());
+            }
+            fence.ensure_held()?;
+            Ok(VectorCatalogRetiredResourceProofV1 {
                 resource: resource.clone(),
                 proof_id,
-                page_id,
-                page_ordinal,
-                page_count: pages,
-                first_fact_ordinal,
-                total_fact_count: count,
-                proof_sha256: proof_sha256.clone(),
-                next_page: next_page.take(),
-                facts: page_facts,
-            };
-            let path = self
-                .paths
-                .vector_bucket_retirement_proof_path(bucket, retirement_id, proof_id, page_id)?;
-            next_page = Some((&self.write_bucket_retirement_record(&path, None, &page, fence).await?).into());
-        }
-        fence.ensure_held()?;
-        Ok(VectorCatalogRetiredResourceProofV1 {
-            resource: resource.clone(),
-            proof_id,
-            proof_root: next_page.ok_or_else(|| evidence_error("empty resource proof"))?,
-            proof_page_count: pages,
-            fact_count: count,
-            proof_sha256,
+                proof_root: next_page.ok_or_else(|| evidence_error("empty resource proof"))?,
+                proof_page_count: pages,
+                fact_count: count,
+                proof_sha256,
+            })
         })
     }
 

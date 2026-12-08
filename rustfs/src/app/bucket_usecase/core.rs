@@ -16,6 +16,7 @@
 
 use super::*;
 use crate::app::storage_api::bucket_usecase::access::requested_bucket_force_delete;
+use futures::FutureExt as _;
 use rustfs_s3_types::Region;
 
 /// Whether `CreateBucket` may record `location`: the server's own region, or
@@ -93,51 +94,56 @@ impl DefaultBucketUsecase {
         envelope: RequestEnvelope,
         input: gateway_dto::CreateBucketInput,
     ) -> rustfs_s3_types::S3Result<gateway_dto::CreateBucketOutput> {
-        rustfs_io_metrics::s3_http_metrics::observe_s3_http_operation(S3Operation::CreateBucket);
-        if input
-            .bucket
-            .as_str()
-            .starts_with(crate::app::storage_api::managed::BUCKET_VECTOR_STORAGE_PREFIX)
-        {
-            return Err(rustfs_s3_types::s3_error!(
-                InvalidBucketName,
-                "bucket name is reserved for managed storage"
-            ));
-        }
-        if let Some(location) = requested_location_constraint(&input) {
-            let location = if location == "EU" { "eu-west-1" } else { location };
-            let region = self.global_region();
-            if !location_constraint_is_served(
-                location,
-                region.as_ref().map_or(RUSTFS_REGION, Region::as_str),
-                &self.additional_regions(),
-            ) {
+        async move {
+            rustfs_io_metrics::s3_http_metrics::observe_s3_http_operation(S3Operation::CreateBucket);
+            if input
+                .bucket
+                .as_str()
+                .starts_with(crate::app::storage_api::managed::BUCKET_VECTOR_STORAGE_PREFIX)
+            {
                 return Err(rustfs_s3_types::s3_error!(
-                    InvalidLocationConstraint,
-                    "The specified location constraint does not match this server's region."
+                    InvalidBucketName,
+                    "bucket name is reserved for managed storage"
                 ));
             }
-        }
+            if let Some(location) = requested_location_constraint(&input) {
+                let location = if location == "EU" { "eu-west-1" } else { location };
+                let region = self.global_region();
+                if !location_constraint_is_served(
+                    location,
+                    region.as_ref().map_or(RUSTFS_REGION, Region::as_str),
+                    &self.additional_regions(),
+                ) {
+                    return Err(rustfs_s3_types::s3_error!(
+                        InvalidLocationConstraint,
+                        "The specified location constraint does not match this server's region."
+                    ));
+                }
+            }
 
-        // An existing bucket needs no mutation. Answer before the mutation queue and the
-        // bucket's exclusive locks, which wait for every in-flight object write.
-        if envelope.req_info().is_some()
-            && let Some(store) = self.object_store()
-            && store
-                .get_bucket_info(input.bucket.as_str(), &BucketOptions::default())
-                .await
-                .is_ok()
-        {
-            let helper = OperationHelper::from_view(&envelope.audit_view(), EventName::BucketCreated, S3Operation::CreateBucket);
-            let result = self.create_bucket_exists_result();
-            let _ = helper.complete_owned(&result, StatusCode::OK, &http::HeaderMap::new());
-            return result;
+            // An existing bucket needs no mutation. Answer before the mutation queue and the
+            // bucket's exclusive locks, which wait for every in-flight object write.
+            if envelope.req_info().is_some()
+                && let Some(store) = self.object_store()
+                && store
+                    .get_bucket_info(input.bucket.as_str(), &BucketOptions::default())
+                    .await
+                    .is_ok()
+            {
+                let helper =
+                    OperationHelper::from_view(&envelope.audit_view(), EventName::BucketCreated, S3Operation::CreateBucket);
+                let result = self.create_bucket_exists_result();
+                let _ = helper.complete_owned(&result, StatusCode::OK, &http::HeaderMap::new());
+                return result;
+            }
+            let usecase = self.clone();
+            await_bucket_usecase_on_fresh_task("bucket creation", move |mutation_permit| async move {
+                Ok(usecase.execute_create_bucket_inner(envelope, input, mutation_permit).await)
+            })
+            .await?
         }
-        let usecase = self.clone();
-        await_bucket_usecase_on_fresh_task("bucket creation", move |mutation_permit| async move {
-            Ok(usecase.execute_create_bucket_inner(envelope, input, mutation_permit).await)
-        })
-        .await?
+        .boxed()
+        .await
     }
 
     async fn execute_create_bucket_inner(
@@ -252,13 +258,17 @@ impl DefaultBucketUsecase {
         envelope: RequestEnvelope,
         input: gateway_dto::DeleteBucketInput,
     ) -> rustfs_s3_types::S3Result<gateway_dto::DeleteBucketOutput> {
-        rustfs_io_metrics::s3_http_metrics::observe_s3_http_operation(S3Operation::DeleteBucket);
-        let usecase = self.clone();
-        await_bucket_usecase_on_fresh_task("bucket deletion", move |mutation_permit| async move {
-            let _mutation_permit = mutation_permit;
-            Ok(usecase.execute_delete_bucket_inner(envelope, input).await)
-        })
-        .await?
+        async move {
+            rustfs_io_metrics::s3_http_metrics::observe_s3_http_operation(S3Operation::DeleteBucket);
+            let usecase = self.clone();
+            await_bucket_usecase_on_fresh_task("bucket deletion", move |mutation_permit| async move {
+                let _mutation_permit = mutation_permit;
+                Ok(usecase.execute_delete_bucket_inner(envelope, input).await)
+            })
+            .await?
+        }
+        .boxed()
+        .await
     }
 
     async fn execute_delete_bucket_inner(

@@ -76,90 +76,94 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         fence.ensure_held()
     }
 
-    pub(super) async fn verify_bucket_retirement_sources_and_progress_with_plan(
-        &self,
-        authority: &VectorBucketCatalogRetirementV1,
-        plan: &LoadedBucketRetirementPlan,
+    pub(super) fn verify_bucket_retirement_sources_and_progress_with_plan<'a>(
+        &'a self,
+        authority: &'a VectorBucketCatalogRetirementV1,
+        plan: &'a LoadedBucketRetirementPlan,
         requirement: CatalogRetirementProgressRequirement,
-        fence: &TableCatalogObjectMutationFence,
-    ) -> TableCatalogStoreResult<()> {
-        let bucket = authority.bucket.to_handle()?;
-        self.require_bucket_retirement_identity(&bucket)?;
-        self.backend.revalidate_bucket_handle(&bucket).await?;
-        let progress_pages = self.load_bucket_retirement_progress_pages(authority, plan, fence).await?;
-        let live_sources: BTreeMap<String, TableCatalogObject> = self
-            .collect_bucket_catalog_sources(&bucket, fence)
-            .await?
-            .into_iter()
-            .collect();
+        fence: &'a TableCatalogObjectMutationFence,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<()>> {
+        Box::pin(async move {
+            let bucket = authority.bucket.to_handle()?;
+            self.require_bucket_retirement_identity(&bucket)?;
+            self.backend.revalidate_bucket_handle(&bucket).await?;
+            let progress_pages = self.load_bucket_retirement_progress_pages(authority, plan, fence).await?;
+            let live_sources: BTreeMap<String, TableCatalogObject> = self
+                .collect_bucket_catalog_sources(&bucket, fence)
+                .await?
+                .into_iter()
+                .collect();
 
-        for (page_index, planned) in plan.targets_by_key.values() {
-            let loaded_page = plan
-                .pages
-                .get(*page_index)
-                .ok_or_else(|| maintenance_error("Catalog target page index is out of bounds"))?;
-            if loaded_page.page.targets.get(usize::from(planned.ordinal)) != Some(&planned.target) {
-                return Err(maintenance_error("Catalog target differs from its original plan page"));
-            }
-            let state = progress_pages[*page_index].1.targets[usize::from(planned.ordinal)].state;
-            match state {
-                VectorCatalogRetirementTargetState::Pending => {
-                    if matches!(requirement, CatalogRetirementProgressRequirement::Complete) {
-                        return Err(TableCatalogStoreError::Unavailable("Catalog retirement still has pending targets".into()));
+            for (page_index, planned) in plan.targets_by_key.values() {
+                let loaded_page = plan
+                    .pages
+                    .get(*page_index)
+                    .ok_or_else(|| maintenance_error("Catalog target page index is out of bounds"))?;
+                if loaded_page.page.targets.get(usize::from(planned.ordinal)) != Some(&planned.target) {
+                    return Err(maintenance_error("Catalog target differs from its original plan page"));
+                }
+                let state = progress_pages[*page_index].1.targets[usize::from(planned.ordinal)].state;
+                match state {
+                    VectorCatalogRetirementTargetState::Pending => {
+                        if matches!(requirement, CatalogRetirementProgressRequirement::Complete) {
+                            return Err(TableCatalogStoreError::Unavailable(
+                                "Catalog retirement still has pending targets".into(),
+                            ));
+                        }
+                        let expected = catalog_retirement_target_reference(&planned.target);
+                        let reference = CatalogMetadataRef::try_from(&expected)?;
+                        let limit = usize::try_from(planned.target.content_length)
+                            .map_err(|_| maintenance_error("Catalog source length overflow"))?;
+                        if limit > VECTOR_BUCKET_RETIREMENT_PAGE_MAX_BYTES {
+                            return Err(maintenance_error("Catalog source exceeds its validated byte bound"));
+                        }
+                        let object = live_sources.get(&planned.target.object_key).ok_or_else(|| {
+                            TableCatalogStoreError::Conflict("pending Catalog retirement source is absent".into())
+                        })?;
+                        reference.verify_read(object)?;
+                        let observed = CatalogMetadataRef::from_read(reference.object_key().clone(), object)?;
+                        if CatalogMetadataRefRecordV1::from(&observed) != expected {
+                            return Err(TableCatalogStoreError::Conflict(
+                                "pending Catalog retirement native identity changed".into(),
+                            ));
+                        }
                     }
-                    let expected = catalog_retirement_target_reference(&planned.target);
-                    let reference = CatalogMetadataRef::try_from(&expected)?;
-                    let limit = usize::try_from(planned.target.content_length)
-                        .map_err(|_| maintenance_error("Catalog source length overflow"))?;
-                    if limit > VECTOR_BUCKET_RETIREMENT_PAGE_MAX_BYTES {
-                        return Err(maintenance_error("Catalog source exceeds its validated byte bound"));
+                    VectorCatalogRetirementTargetState::DeleteAcknowledged => {
+                        if matches!(requirement, CatalogRetirementProgressRequirement::Prepared) {
+                            return Err(maintenance_error("unpublished Catalog plan contains dispatched progress"));
+                        }
                     }
-                    let object = live_sources
-                        .get(&planned.target.object_key)
-                        .ok_or_else(|| TableCatalogStoreError::Conflict("pending Catalog retirement source is absent".into()))?;
-                    reference.verify_read(object)?;
-                    let observed = CatalogMetadataRef::from_read(reference.object_key().clone(), object)?;
-                    if CatalogMetadataRefRecordV1::from(&observed) != expected {
-                        return Err(TableCatalogStoreError::Conflict(
-                            "pending Catalog retirement native identity changed".into(),
+                    VectorCatalogRetirementTargetState::InFlight | VectorCatalogRetirementTargetState::Unknown => {
+                        return Err(TableCatalogStoreError::Unavailable(
+                            "Catalog retirement has an unresolved native outcome; original recovery confirmation is required"
+                                .into(),
                         ));
                     }
                 }
-                VectorCatalogRetirementTargetState::DeleteAcknowledged => {
-                    if matches!(requirement, CatalogRetirementProgressRequirement::Prepared) {
-                        return Err(maintenance_error("unpublished Catalog plan contains dispatched progress"));
-                    }
-                }
-                VectorCatalogRetirementTargetState::InFlight | VectorCatalogRetirementTargetState::Unknown => {
-                    return Err(TableCatalogStoreError::Unavailable(
-                        "Catalog retirement has an unresolved native outcome; original recovery confirmation is required".into(),
+            }
+
+            // Reconcile the current source inventory against the retained exact plan.
+            // Completed targets may be absent; new or reappearing sources block cleanup.
+            for (key, object) in &live_sources {
+                let (page_index, planned) = plan.targets_by_key.get(key).ok_or_else(|| {
+                    TableCatalogStoreError::Conflict("Catalog source is outside the retirement inventory".into())
+                })?;
+                if progress_pages[*page_index].1.targets[usize::from(planned.ordinal)].state
+                    != VectorCatalogRetirementTargetState::Pending
+                {
+                    return Err(TableCatalogStoreError::Conflict(
+                        "acknowledged Catalog retirement source is present".into(),
                     ));
                 }
+                let expected = catalog_retirement_target_reference(&planned.target);
+                let observed = CatalogMetadataRef::from_read(CatalogObjectKey::try_new(key.clone())?, object)?;
+                if CatalogMetadataRefRecordV1::from(&observed) != expected {
+                    return Err(TableCatalogStoreError::Conflict("Catalog inventory native identity changed".into()));
+                }
             }
-        }
-
-        // Reconcile the current source inventory against the retained exact plan.
-        // Completed targets may be absent; new or reappearing sources block cleanup.
-        for (key, object) in &live_sources {
-            let (page_index, planned) = plan
-                .targets_by_key
-                .get(key)
-                .ok_or_else(|| TableCatalogStoreError::Conflict("Catalog source is outside the retirement inventory".into()))?;
-            if progress_pages[*page_index].1.targets[usize::from(planned.ordinal)].state
-                != VectorCatalogRetirementTargetState::Pending
-            {
-                return Err(TableCatalogStoreError::Conflict(
-                    "acknowledged Catalog retirement source is present".into(),
-                ));
-            }
-            let expected = catalog_retirement_target_reference(&planned.target);
-            let observed = CatalogMetadataRef::from_read(CatalogObjectKey::try_new(key.clone())?, object)?;
-            if CatalogMetadataRefRecordV1::from(&observed) != expected {
-                return Err(TableCatalogStoreError::Conflict("Catalog inventory native identity changed".into()));
-            }
-        }
-        self.backend.revalidate_bucket_handle(&bucket).await?;
-        fence.ensure_held()
+            self.backend.revalidate_bucket_handle(&bucket).await?;
+            fence.ensure_held()
+        })
     }
 
     async fn execute_bucket_retirement_target_with_progress(
@@ -318,75 +322,77 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         fence.ensure_held()
     }
 
-    pub(super) async fn execute_bucket_retirement_after_validation(
-        &self,
-        validated: &ValidatedBucketCatalogRetirement,
-        execution: &CatalogCleanupExecution,
-        fence: &TableCatalogObjectMutationFence,
-    ) -> TableCatalogStoreResult<()> {
-        let authority = &validated.authority;
-        let original: VectorBucketCatalogRetirementV1 = self
-            .read_bucket_retirement_record(&(&validated.reference).into(), fence)
-            .await?;
-        if original != *authority {
-            return Err(TableCatalogStoreError::Conflict("Catalog authority changed before execution".into()));
-        }
-        let mut progress_pages = self
-            .load_bucket_retirement_progress_pages(authority, &validated.plan, fence)
-            .await?;
-        for (_, progress) in &progress_pages {
-            if progress.targets.iter().any(|target| {
-                matches!(
-                    target.state,
-                    VectorCatalogRetirementTargetState::InFlight | VectorCatalogRetirementTargetState::Unknown
-                )
-            }) {
-                return Err(TableCatalogStoreError::Unavailable(
-                    "Catalog retirement has an unresolved native outcome; original recovery confirmation is required".into(),
-                ));
-            }
-        }
-        let mut by_rank: [Vec<(usize, CatalogRetirementPlannedTarget)>; 7] = std::array::from_fn(|_| Vec::new());
-        for (page_index, planned) in validated.plan.targets_by_key.values() {
-            let loaded_page = validated
-                .plan
-                .pages
-                .get(*page_index)
-                .ok_or_else(|| maintenance_error("Catalog target page index is out of bounds"))?;
-            if loaded_page.page.targets.get(usize::from(planned.ordinal)) != Some(&planned.target) {
-                return Err(maintenance_error("Catalog target differs from its original plan page"));
-            }
-            let rank = usize::from(bucket_retirement_delete_rank(planned.target.kind));
-            by_rank[rank].push((*page_index, planned.clone()));
-        }
-        for rank_targets in &by_rank {
-            for (page_index, planned) in rank_targets {
-                self.execute_bucket_retirement_target_with_progress(
-                    validated,
-                    planned,
-                    &mut progress_pages[*page_index],
-                    execution,
-                    fence,
-                )
+    pub(super) fn execute_bucket_retirement_after_validation<'a>(
+        &'a self,
+        validated: &'a ValidatedBucketCatalogRetirement,
+        execution: &'a CatalogCleanupExecution,
+        fence: &'a TableCatalogObjectMutationFence,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<()>> {
+        Box::pin(async move {
+            let authority = &validated.authority;
+            let original: VectorBucketCatalogRetirementV1 = self
+                .read_bucket_retirement_record(&(&validated.reference).into(), fence)
                 .await?;
+            if original != *authority {
+                return Err(TableCatalogStoreError::Conflict("Catalog authority changed before execution".into()));
             }
-        }
-        self.verify_bucket_retirement_sources_and_progress_with_plan(
-            authority,
-            &validated.plan,
-            CatalogRetirementProgressRequirement::Complete,
-            fence,
-        )
-        .await?;
-        #[cfg(test)]
-        checkpoint(
-            CatalogRetirementObservedPhase::CatalogPreparationCompleted,
-            authority,
-            &validated.reference,
-            None,
-        )
-        .await?;
-        Ok(())
+            let mut progress_pages = self
+                .load_bucket_retirement_progress_pages(authority, &validated.plan, fence)
+                .await?;
+            for (_, progress) in &progress_pages {
+                if progress.targets.iter().any(|target| {
+                    matches!(
+                        target.state,
+                        VectorCatalogRetirementTargetState::InFlight | VectorCatalogRetirementTargetState::Unknown
+                    )
+                }) {
+                    return Err(TableCatalogStoreError::Unavailable(
+                        "Catalog retirement has an unresolved native outcome; original recovery confirmation is required".into(),
+                    ));
+                }
+            }
+            let mut by_rank: [Vec<(usize, CatalogRetirementPlannedTarget)>; 7] = std::array::from_fn(|_| Vec::new());
+            for (page_index, planned) in validated.plan.targets_by_key.values() {
+                let loaded_page = validated
+                    .plan
+                    .pages
+                    .get(*page_index)
+                    .ok_or_else(|| maintenance_error("Catalog target page index is out of bounds"))?;
+                if loaded_page.page.targets.get(usize::from(planned.ordinal)) != Some(&planned.target) {
+                    return Err(maintenance_error("Catalog target differs from its original plan page"));
+                }
+                let rank = usize::from(bucket_retirement_delete_rank(planned.target.kind));
+                by_rank[rank].push((*page_index, planned.clone()));
+            }
+            for rank_targets in &by_rank {
+                for (page_index, planned) in rank_targets {
+                    self.execute_bucket_retirement_target_with_progress(
+                        validated,
+                        planned,
+                        &mut progress_pages[*page_index],
+                        execution,
+                        fence,
+                    )
+                    .await?;
+                }
+            }
+            self.verify_bucket_retirement_sources_and_progress_with_plan(
+                authority,
+                &validated.plan,
+                CatalogRetirementProgressRequirement::Complete,
+                fence,
+            )
+            .await?;
+            #[cfg(test)]
+            checkpoint(
+                CatalogRetirementObservedPhase::CatalogPreparationCompleted,
+                authority,
+                &validated.reference,
+                None,
+            )
+            .await?;
+            Ok(())
+        })
     }
 
     #[cfg(test)]

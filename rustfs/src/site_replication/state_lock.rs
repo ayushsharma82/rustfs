@@ -40,6 +40,9 @@
 
 use super::{S3Error, S3ErrorCode, S3Result, SiteReplicationState, load_site_replication_state_no_lock};
 use crate::storage_api::site_replication::{ECStore, with_config_object_read_lock, with_config_object_write_lock};
+use futures::FutureExt as _;
+use futures::future::BoxFuture;
+use std::any::Any;
 use std::sync::Arc;
 
 use crate::runtime_sources::current_object_store_handle;
@@ -48,6 +51,44 @@ use crate::runtime_sources::current_object_store_handle;
 /// retry-event queue. Shared by the typed handler-side accessors and the
 /// byte-level tolerant reload on the service side.
 pub(crate) const SITE_REPLICATION_STATE_PATH: &str = "config/site-replication/state.json";
+
+type BoxedAny = Box<dyn Any + Send>;
+type ErasedWriteOp =
+    Box<dyn FnOnce(crate::storage_api::site_replication::WriteCommitGuard) -> BoxFuture<'static, S3Result<BoxedAny>> + Send>;
+type ErasedReadOp = Box<dyn FnOnce(SiteReplicationState) -> BoxFuture<'static, S3Result<BoxedAny>> + Send>;
+
+fn downcast_erased_result<T: Send + 'static>(boxed: BoxedAny) -> S3Result<T> {
+    boxed
+        .downcast::<T>()
+        .map(|value| *value)
+        .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "site replication state lock type mismatch"))
+}
+
+fn with_site_replication_state_lock_on_erased(
+    store: Arc<ECStore>,
+    operation: ErasedWriteOp,
+) -> BoxFuture<'static, S3Result<BoxedAny>> {
+    async move {
+        with_config_object_write_lock(store, SITE_REPLICATION_STATE_PATH.to_string(), operation)
+            .await
+            .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("lock site replication state failed: {e}")))?
+    }
+    .boxed()
+}
+
+fn with_site_replication_state_read_lock_erased(operation: ErasedReadOp) -> BoxFuture<'static, S3Result<BoxedAny>> {
+    async move {
+        let store = current_object_store_handle().ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "Not init"))?;
+        let read_store = store.clone();
+        with_config_object_read_lock(store, SITE_REPLICATION_STATE_PATH.to_string(), move || async move {
+            let state = load_site_replication_state_no_lock(read_store).await?;
+            operation(state).await
+        })
+        .await
+        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("lock site replication state failed: {e}")))?
+    }
+    .boxed()
+}
 
 /// Run `operation` under the site-replication state transaction boundary:
 /// the distributed state-object write lock.
@@ -72,14 +113,15 @@ where
     F: FnOnce(SiteReplicationState) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = S3Result<T>> + Send + 'static,
 {
-    let store = current_object_store_handle().ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "Not init"))?;
-    let read_store = store.clone();
-    with_config_object_read_lock(store, SITE_REPLICATION_STATE_PATH.to_string(), move || async move {
-        let state = load_site_replication_state_no_lock(read_store).await?;
-        operation(state).await
-    })
-    .await
-    .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("lock site replication state failed: {e}")))?
+    let erased: ErasedReadOp = Box::new(move |state| {
+        async move {
+            let value = operation(state).await?;
+            Ok(Box::new(value) as BoxedAny)
+        }
+        .boxed()
+    });
+    let boxed = with_site_replication_state_read_lock_erased(erased).await?;
+    downcast_erased_result(boxed)
 }
 
 /// Context-store variant for callers that resolve their store from an
@@ -94,7 +136,13 @@ where
     F: FnOnce(crate::storage_api::site_replication::WriteCommitGuard) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = S3Result<T>> + Send + 'static,
 {
-    with_config_object_write_lock(store, SITE_REPLICATION_STATE_PATH.to_string(), operation)
-        .await
-        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("lock site replication state failed: {e}")))?
+    let erased: ErasedWriteOp = Box::new(move |guard| {
+        async move {
+            let value = operation(guard).await?;
+            Ok(Box::new(value) as BoxedAny)
+        }
+        .boxed()
+    });
+    let boxed = with_site_replication_state_lock_on_erased(store, erased).await?;
+    downcast_erased_result(boxed)
 }

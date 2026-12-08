@@ -22,7 +22,7 @@ use std::{
     time::Duration,
 };
 
-use futures::StreamExt;
+use futures::{FutureExt as _, StreamExt};
 use rand::RngExt as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -2033,7 +2033,7 @@ async fn record_durable_config_progress_fenced(
     // both save helpers recognize an already-persisted byte-identical target
     // and repair a crash between the quorum write and receipt advancement.
     ensure_durable_write_fence(fences_current, "before decommission progress receipt")?;
-    let result = Box::pin(api.record_durable_ilm_decommission_progress(name, data)).await;
+    let result = api.record_durable_ilm_decommission_progress(name, data).boxed().await;
     ensure_durable_write_fence(fences_current, "during decommission progress receipt")?;
     result
 }
@@ -2077,7 +2077,10 @@ async fn delete_durable_config_if_match(
     }
     // Terminal receipt is the durable authorization to remove every copy a
     // pool decommission may have staged. It must precede the first delete.
-    let target_pool_indices = Box::pin(api.record_durable_ilm_decommission_terminal_target_pools(name, current_data)).await?;
+    let target_pool_indices = api
+        .record_durable_ilm_decommission_terminal_target_pools(name, current_data)
+        .boxed()
+        .await?;
     if !fences_current() {
         return Err(Error::other("durable ILM terminal cleanup fence changed after terminal receipt"));
     }
@@ -3190,17 +3193,9 @@ pub(crate) async fn prepare_tier_delete_dispatch(
     fleet_proof: TierDeleteJournalFleetProofToken,
     bucket_fence: &crate::object_api::NamespaceLockFence,
 ) -> Result<PreparedTierDeleteDispatch> {
-    Box::pin(prepare_tier_delete_dispatch_inner(
-        api,
-        bucket,
-        bucket_incarnation,
-        prefix,
-        entries,
-        fleet_proof,
-        bucket_fence,
-        true,
-    ))
-    .await
+    prepare_tier_delete_dispatch_inner(api, bucket, bucket_incarnation, prefix, entries, fleet_proof, bucket_fence, true)
+        .boxed()
+        .await
 }
 
 pub(crate) async fn resume_tier_delete_dispatch(
@@ -3212,17 +3207,9 @@ pub(crate) async fn resume_tier_delete_dispatch(
     fleet_proof: TierDeleteJournalFleetProofToken,
     bucket_fence: &crate::object_api::NamespaceLockFence,
 ) -> Result<PreparedTierDeleteDispatch> {
-    Box::pin(prepare_tier_delete_dispatch_inner(
-        api,
-        bucket,
-        bucket_incarnation,
-        prefix,
-        entries,
-        fleet_proof,
-        bucket_fence,
-        false,
-    ))
-    .await
+    prepare_tier_delete_dispatch_inner(api, bucket, bucket_incarnation, prefix, entries, fleet_proof, bucket_fence, false)
+        .boxed()
+        .await
 }
 
 #[allow(clippy::too_many_arguments)]

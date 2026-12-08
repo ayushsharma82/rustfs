@@ -43,6 +43,7 @@ use crate::storage_api::pool_reload::{
     trigger_fleet_capability_probe_refresh,
 };
 use crate::storage_api::startup::storage::InstanceContext;
+use futures_util::FutureExt as _;
 use futures_util::stream::{self, StreamExt};
 use parking_lot::{Mutex as SyncMutex, RwLock as SyncRwLock};
 use rustfs_protos::proto_gen::node_service::SignalServiceResponse;
@@ -2864,6 +2865,7 @@ async fn evaluate_pool_config_internal(
     store: &Arc<ECStore>,
     req: &PoolConfigCheckRequest,
 ) -> EvaluatedConfigCheck {
+    async move {
     let checked_at = now_rfc3339();
     let current_endpoints = resolve_active_endpoints(store);
     let pool_meta = store.pool_meta.read().await.clone();
@@ -3455,6 +3457,9 @@ async fn evaluate_pool_config_internal(
         parsed_endpoints,
         candidate: Some(candidate),
     }
+    }
+    .boxed()
+    .await
 }
 
 fn should_record_maintenance_check(
@@ -3511,6 +3516,7 @@ async fn preflight_pool_reload_inner(
     req: PoolPreflightRequest,
     require_maintenance: bool,
 ) -> Result<PoolPreflightReport, PoolReloadError> {
+    async move {
     let evaluated = evaluate_pool_config_internal(
         runtime,
         store,
@@ -4235,6 +4241,9 @@ async fn preflight_pool_reload_inner(
         warnings,
         summary,
     })
+    }
+    .boxed()
+    .await
 }
 
 fn joining_peer_hosts(current_endpoints: &EndpointServerPools, target_endpoints: &EndpointServerPools) -> BTreeSet<String> {
@@ -4547,181 +4556,188 @@ async fn resume_pending_reload_commit(
     pending: PendingReloadCommit,
     actor: &str,
 ) -> Result<PoolHotReloadResponse, PoolReloadError> {
-    let locked_sdc = locked_set_drive_count_for_commit(Some(initial_store), &pending.expected_topologies);
-    let (target_endpoints, target_setup_type) = EndpointServerPools::from_volumes_with_set_drive_count(
-        &runtime.server_address,
-        pending.target_volumes.clone(),
-        locked_sdc,
-    )
-    .await
-    .map_err(|err| PoolReloadError::InvalidArgument(format!("failed to parse pending target endpoints: {err}")))?;
-
-    let expected_topologies = if !pending.expected_topologies.is_empty() {
-        pending.expected_topologies.clone()
-    } else {
-        build_pool_topology_fingerprints(&target_endpoints, None, None).unwrap_or_default()
-    };
-
-    // Ensure local startup config file is persisted & verified before resuming cutover.
-    prepare_and_verify_local_config_file(runtime, &pending.target_volumes, pending.persist_config, &expected_topologies)
+    async move {
+        let locked_sdc = locked_set_drive_count_for_commit(Some(initial_store), &pending.expected_topologies);
+        let (target_endpoints, target_setup_type) = EndpointServerPools::from_volumes_with_set_drive_count(
+            &runtime.server_address,
+            pending.target_volumes.clone(),
+            locked_sdc,
+        )
         .await
-        .map_err(|err| PoolReloadError::Internal(format!("failed to verify local startup configuration during resume: {err}")))?;
+        .map_err(|err| PoolReloadError::InvalidArgument(format!("failed to parse pending target endpoints: {err}")))?;
 
-    let target_cmds: Vec<String> = target_endpoints.as_ref().iter().map(|p| p.cmd_line.clone()).collect();
-    let current_endpoints = resolve_active_endpoints(initial_store);
-    let current_cmds: Vec<String> = current_endpoints.as_ref().iter().map(|p| p.cmd_line.clone()).collect();
-    let prev_gen = initial_store.topology_generation();
-    let prev_pool_count = current_cmds.len();
+        let expected_topologies = if !pending.expected_topologies.is_empty() {
+            pending.expected_topologies.clone()
+        } else {
+            build_pool_topology_fingerprints(&target_endpoints, None, None).unwrap_or_default()
+        };
 
-    let commit_epoch = maintenance_state
-        .epoch
-        .max(runtime.maintenance.read().epoch)
-        .saturating_add(1);
-    let notification_sys = current_notification_system().or_else(get_global_notification_sys);
-    let mut remote_peers: Vec<(String, PeerRestClient)> =
-        build_peer_clients_for_endpoints(&target_endpoints, notification_sys.as_ref())
-            .into_iter()
-            .map(|(host, _, client)| (host, client))
-            .collect();
+        // Ensure local startup config file is persisted & verified before resuming cutover.
+        prepare_and_verify_local_config_file(runtime, &pending.target_volumes, pending.persist_config, &expected_topologies)
+            .await
+            .map_err(|err| {
+                PoolReloadError::Internal(format!("failed to verify local startup configuration during resume: {err}"))
+            })?;
 
-    let local_is_elected_writer = target_endpoints
-        .as_ref()
-        .first()
-        .and_then(|pool| pool.endpoints.as_ref().first())
-        .is_some_and(|ep| ep.is_local);
+        let target_cmds: Vec<String> = target_endpoints.as_ref().iter().map(|p| p.cmd_line.clone()).collect();
+        let current_endpoints = resolve_active_endpoints(initial_store);
+        let current_cmds: Vec<String> = current_endpoints.as_ref().iter().map(|p| p.cmd_line.clone()).collect();
+        let prev_gen = initial_store.topology_generation();
+        let prev_pool_count = current_cmds.len();
 
-    let mut target_gen = pending.target_generation.max(prev_gen);
-    let make_commit_payload = |commit_gen: u64| {
-        serde_json::to_string(&PeerCommitRequest {
-            mode: pending.mode,
-            volumes: pending.target_volumes.clone(),
-            expected_target_generation: Some(commit_gen),
-            commit_epoch,
-            persist_config: pending.persist_config,
-            expected_topologies: expected_topologies.clone(),
-        })
-        .map_err(|err| PoolReloadError::Internal(format!("failed to serialize peer commit payload: {err}")))
-    };
+        let commit_epoch = maintenance_state
+            .epoch
+            .max(runtime.maintenance.read().epoch)
+            .saturating_add(1);
+        let notification_sys = current_notification_system().or_else(get_global_notification_sys);
+        let mut remote_peers: Vec<(String, PeerRestClient)> =
+            build_peer_clients_for_endpoints(&target_endpoints, notification_sys.as_ref())
+                .into_iter()
+                .map(|(host, _, client)| (host, client))
+                .collect();
 
-    let mut peer_results = Vec::with_capacity(remote_peers.len() + 1);
-    let unacked_set: HashSet<String> = pending.unacknowledged_peers.iter().cloned().collect();
-
-    // Sequence elected writer FIRST if coordinator is not elected writer and elected writer is unacked.
-    if !local_is_elected_writer
-        && let Some(elected_host) = target_endpoints
+        let local_is_elected_writer = target_endpoints
             .as_ref()
             .first()
             .and_then(|pool| pool.endpoints.as_ref().first())
-            .map(|ep| ep.host_port())
-        && (unacked_set.is_empty() || unacked_set.contains(&elected_host))
-        && let Some(pos) = remote_peers.iter().position(|(host, _)| host == &elected_host)
-    {
-        let (host, client) = remote_peers.remove(pos);
-        let payload = make_commit_payload(target_gen)?;
-        let writer_result = send_peer_commit(host, client, payload, ELECTED_WRITER_COMMIT_TIMEOUT).await;
-        if let Some(writer_gen) = writer_result.generation {
-            target_gen = target_gen.max(writer_gen);
-        }
-        peer_results.push(writer_result);
-    }
+            .is_some_and(|ep| ep.is_local);
 
-    let joining_peers = if pending.mode == TopologyReloadMode::Expand && local_is_elected_writer && current_cmds != target_cmds {
-        let joining_hosts = joining_peer_hosts(&current_endpoints, &target_endpoints);
-        let mut joining = Vec::new();
-        let mut remaining = Vec::with_capacity(remote_peers.len());
-        for (host, client) in remote_peers {
-            if joining_hosts.contains(&host) {
-                joining.push((host, client));
-            } else {
-                remaining.push((host, client));
+        let mut target_gen = pending.target_generation.max(prev_gen);
+        let make_commit_payload = |commit_gen: u64| {
+            serde_json::to_string(&PeerCommitRequest {
+                mode: pending.mode,
+                volumes: pending.target_volumes.clone(),
+                expected_target_generation: Some(commit_gen),
+                commit_epoch,
+                persist_config: pending.persist_config,
+                expected_topologies: expected_topologies.clone(),
+            })
+            .map_err(|err| PoolReloadError::Internal(format!("failed to serialize peer commit payload: {err}")))
+        };
+
+        let mut peer_results = Vec::with_capacity(remote_peers.len() + 1);
+        let unacked_set: HashSet<String> = pending.unacknowledged_peers.iter().cloned().collect();
+
+        // Sequence elected writer FIRST if coordinator is not elected writer and elected writer is unacked.
+        if !local_is_elected_writer
+            && let Some(elected_host) = target_endpoints
+                .as_ref()
+                .first()
+                .and_then(|pool| pool.endpoints.as_ref().first())
+                .map(|ep| ep.host_port())
+            && (unacked_set.is_empty() || unacked_set.contains(&elected_host))
+            && let Some(pos) = remote_peers.iter().position(|(host, _)| host == &elected_host)
+        {
+            let (host, client) = remote_peers.remove(pos);
+            let payload = make_commit_payload(target_gen)?;
+            let writer_result = send_peer_commit(host, client, payload, ELECTED_WRITER_COMMIT_TIMEOUT).await;
+            if let Some(writer_gen) = writer_result.generation {
+                target_gen = target_gen.max(writer_gen);
             }
+            peer_results.push(writer_result);
         }
-        remote_peers = remaining;
-        joining
-    } else {
-        Vec::new()
-    };
 
-    let (local_gen, joining_peer_results) = if current_cmds != target_cmds {
-        let payload = make_commit_payload(target_gen)?;
-        let (_, new_gen, _, _, j_res) = apply_local_topology_cutover_with_barrier(
+        let joining_peers =
+            if pending.mode == TopologyReloadMode::Expand && local_is_elected_writer && current_cmds != target_cmds {
+                let joining_hosts = joining_peer_hosts(&current_endpoints, &target_endpoints);
+                let mut joining = Vec::new();
+                let mut remaining = Vec::with_capacity(remote_peers.len());
+                for (host, client) in remote_peers {
+                    if joining_hosts.contains(&host) {
+                        joining.push((host, client));
+                    } else {
+                        remaining.push((host, client));
+                    }
+                }
+                remote_peers = remaining;
+                joining
+            } else {
+                Vec::new()
+            };
+
+        let (local_gen, joining_peer_results) = if current_cmds != target_cmds {
+            let payload = make_commit_payload(target_gen)?;
+            let (_, new_gen, _, _, j_res) = apply_local_topology_cutover_with_barrier(
+                runtime,
+                initial_store,
+                target_endpoints.clone(),
+                target_setup_type,
+                pending.mode,
+                pending.target_volumes.clone(),
+                joining_peers,
+                Some(payload),
+                Some(target_gen),
+            )
+            .await?;
+            (new_gen, j_res)
+        } else {
+            (initial_store.sync_topology_generation_at_least(target_gen), Vec::new())
+        };
+        target_gen = target_gen.max(local_gen);
+
+        peer_results.insert(
+            0,
+            PeerReloadResult {
+                endpoint: runtime.server_address.clone(),
+                is_local: true,
+                success: true,
+                generation: Some(target_gen),
+                config_persisted_verified: true,
+                error: None,
+            },
+        );
+        peer_results.extend(joining_peer_results);
+
+        let remaining_peers: Vec<(String, PeerRestClient)> = remote_peers
+            .into_iter()
+            .filter(|(host, _)| unacked_set.is_empty() || unacked_set.contains(host))
+            .collect();
+
+        if !remaining_peers.is_empty() {
+            let commit_payload = make_commit_payload(target_gen)?;
+            let futs = remaining_peers.into_iter().enumerate().map(|(idx, (host, client))| {
+                let payload = commit_payload.clone();
+                async move { (idx, send_peer_commit(host, client, payload, PEER_COMMIT_TIMEOUT).await) }
+            });
+            let mut indexed: Vec<(usize, PeerReloadResult)> =
+                stream::iter(futs).buffer_unordered(PEER_FANOUT_CONCURRENCY).collect().await;
+            indexed.sort_by_key(|(idx, _)| *idx);
+            peer_results.extend(indexed.into_iter().map(|(_, r)| r));
+        }
+
+        let completed_at = now_rfc3339();
+        let new_store = resolve_store(runtime)?;
+        let new_pool_meta = new_store.pool_meta.read().await.clone();
+        let active_pools = summarize_endpoint_pools(&target_endpoints, Some(&new_pool_meta));
+        let transition_kind = match pending.mode {
+            TopologyReloadMode::Expand => TopologyTransitionKind::Expand,
+            TopologyReloadMode::Decommission => TopologyTransitionKind::Decommission,
+        };
+
+        finalize_commit_convergence(
             runtime,
-            initial_store,
-            target_endpoints.clone(),
-            target_setup_type,
+            &new_store,
+            &target_endpoints,
+            maintenance_state,
+            true,
             pending.mode,
-            pending.target_volumes.clone(),
-            joining_peers,
-            Some(payload),
-            Some(target_gen),
+            transition_kind,
+            pending.target_volumes,
+            pending.persist_config,
+            expected_topologies,
+            active_pools,
+            prev_gen,
+            target_gen,
+            prev_pool_count,
+            target_cmds.len(),
+            peer_results,
+            None,
+            completed_at,
+            actor,
         )
-        .await?;
-        (new_gen, j_res)
-    } else {
-        (initial_store.sync_topology_generation_at_least(target_gen), Vec::new())
-    };
-    target_gen = target_gen.max(local_gen);
-
-    peer_results.insert(
-        0,
-        PeerReloadResult {
-            endpoint: runtime.server_address.clone(),
-            is_local: true,
-            success: true,
-            generation: Some(target_gen),
-            config_persisted_verified: true,
-            error: None,
-        },
-    );
-    peer_results.extend(joining_peer_results);
-
-    let remaining_peers: Vec<(String, PeerRestClient)> = remote_peers
-        .into_iter()
-        .filter(|(host, _)| unacked_set.is_empty() || unacked_set.contains(host))
-        .collect();
-
-    if !remaining_peers.is_empty() {
-        let commit_payload = make_commit_payload(target_gen)?;
-        let futs = remaining_peers.into_iter().enumerate().map(|(idx, (host, client))| {
-            let payload = commit_payload.clone();
-            async move { (idx, send_peer_commit(host, client, payload, PEER_COMMIT_TIMEOUT).await) }
-        });
-        let mut indexed: Vec<(usize, PeerReloadResult)> =
-            stream::iter(futs).buffer_unordered(PEER_FANOUT_CONCURRENCY).collect().await;
-        indexed.sort_by_key(|(idx, _)| *idx);
-        peer_results.extend(indexed.into_iter().map(|(_, r)| r));
+        .await
     }
-
-    let completed_at = now_rfc3339();
-    let new_store = resolve_store(runtime)?;
-    let new_pool_meta = new_store.pool_meta.read().await.clone();
-    let active_pools = summarize_endpoint_pools(&target_endpoints, Some(&new_pool_meta));
-    let transition_kind = match pending.mode {
-        TopologyReloadMode::Expand => TopologyTransitionKind::Expand,
-        TopologyReloadMode::Decommission => TopologyTransitionKind::Decommission,
-    };
-
-    finalize_commit_convergence(
-        runtime,
-        &new_store,
-        &target_endpoints,
-        maintenance_state,
-        true,
-        pending.mode,
-        transition_kind,
-        pending.target_volumes,
-        pending.persist_config,
-        expected_topologies,
-        active_pools,
-        prev_gen,
-        target_gen,
-        prev_pool_count,
-        target_cmds.len(),
-        peer_results,
-        None,
-        completed_at,
-        actor,
-    )
+    .boxed()
     .await
 }
 
@@ -4747,6 +4763,7 @@ async fn finalize_commit_convergence(
     completed_at: String,
     actor: &str,
 ) -> Result<PoolHotReloadResponse, PoolReloadError> {
+    async move {
     let mut unacknowledged_peers = Vec::new();
     let mut failed_summaries = Vec::new();
     let mut all_configs_verified = true;
@@ -4957,6 +4974,9 @@ async fn finalize_commit_convergence(
         message,
         completed_at,
     })
+    }
+    .boxed()
+    .await
 }
 
 async fn execute_hot_reload_orchestrated(
@@ -4968,6 +4988,7 @@ async fn execute_hot_reload_orchestrated(
     require_maintenance: bool,
     actor: &str,
 ) -> Result<PoolHotReloadResponse, PoolReloadError> {
+    async move {
     let _ = validate_caller_config_file_path(runtime, config_file_path.as_deref())?;
     let _orchestration_guard = OrchestrationGuard::try_acquire(runtime)?;
 
@@ -5460,6 +5481,9 @@ async fn execute_hot_reload_orchestrated(
         actor,
     )
     .await
+    }
+    .boxed()
+    .await
 }
 
 /// Phase 4a: Exit Maintenance Mode — either applying the validated new pool
@@ -5674,295 +5698,244 @@ pub(crate) async fn handle_peer_pool_reload_signal(
     payload: &str,
     _dry_run: bool,
 ) -> Response<SignalServiceResponse> {
-    let ok_resp = |json: Option<String>| {
-        Response::new(SignalServiceResponse {
-            success: true,
-            error_info: None,
-            protocol_version: rustfs_protos::DYNAMIC_CONFIG_PROTOCOL_VERSION,
-            config_fingerprint: json,
-        })
-    };
-    let err_resp = |msg: String| {
-        Response::new(SignalServiceResponse {
-            success: false,
-            error_info: Some(msg),
-            protocol_version: rustfs_protos::DYNAMIC_CONFIG_PROTOCOL_VERSION,
-            config_fingerprint: None,
-        })
-    };
+    async move {
+        let ok_resp = |json: Option<String>| {
+            Response::new(SignalServiceResponse {
+                success: true,
+                error_info: None,
+                protocol_version: rustfs_protos::DYNAMIC_CONFIG_PROTOCOL_VERSION,
+                config_fingerprint: json,
+            })
+        };
+        let err_resp = |msg: String| {
+            Response::new(SignalServiceResponse {
+                success: false,
+                error_info: Some(msg),
+                protocol_version: rustfs_protos::DYNAMIC_CONFIG_PROTOCOL_VERSION,
+                config_fingerprint: None,
+            })
+        };
 
-    let runtime = match resolve_runtime(server_ctx) {
-        Ok(rt) => rt,
-        Err(err) => return err_resp(err.to_string()),
-    };
+        let runtime = match resolve_runtime(server_ctx) {
+            Ok(rt) => rt,
+            Err(err) => return err_resp(err.to_string()),
+        };
 
-    match op {
-        PEER_OP_PROBE => {
-            let probe_req = if payload.trim().is_empty() {
-                PeerProbeRequest::default()
-            } else {
-                match serde_json::from_str::<PeerProbeRequest>(payload) {
-                    Ok(req) => req,
-                    Err(err) => return err_resp(format!("invalid probe payload: {err}")),
-                }
-            };
-            // Security invariant (`R-P0-2`): ALWAYS read this peer's own configured
-            // `RUSTFS_CONFIG_FILE`, ignoring any peer-supplied `config_file_path`.
-            let mut resp = local_probe_response(&runtime).await;
-            // Bidirectional startup drift detection: if this node is still in cold
-            // startup (store not yet initialized and maintenance inactive), check
-            // any sender topology/EC/width attached to an incoming startup probe so
-            // a drifted peer that exits quickly cannot go unobserved.
-            if resolve_store(&runtime).is_err()
-                && !resp.maintenance_active
-                && (probe_req.sender_effective_standard_parity.is_some()
-                    || probe_req.sender_effective_rrs_parity.is_some()
-                    || probe_req.sender_erasure_set_drive_count.is_some()
-                    || !probe_req.sender_active_pool_topologies.is_empty())
-            {
-                let sender_label = probe_req.sender_host.as_deref().unwrap_or("peer");
-                let drift = compare_startup_peer_topology(
-                    sender_label,
-                    &resp.active_pool_topologies,
-                    resp.effective_standard_parity,
-                    resp.effective_rrs_parity,
-                    resp.active_pool_topologies.first().map(|p| p.drives_per_set),
-                    resp.erasure_set_drive_count,
-                    &probe_req.sender_active_pool_topologies,
-                    probe_req.sender_effective_standard_parity,
-                    probe_req.sender_effective_rrs_parity,
-                    probe_req.sender_erasure_set_drive_count,
-                    false,
-                );
-                if !drift.is_empty() {
-                    let msg = drift.join("; ");
-                    let mut guard = runtime.startup_peer_drift_error.write();
-                    if guard.is_none() {
-                        *guard = Some(msg);
+        match op {
+            PEER_OP_PROBE => {
+                let probe_req = if payload.trim().is_empty() {
+                    PeerProbeRequest::default()
+                } else {
+                    match serde_json::from_str::<PeerProbeRequest>(payload) {
+                        Ok(req) => req,
+                        Err(err) => return err_resp(format!("invalid probe payload: {err}")),
                     }
-                    resp.startup_drift_detected = guard.clone();
-                }
-            }
-            match serde_json::to_string(&resp) {
-                Ok(json) => ok_resp(Some(json)),
-                Err(err) => err_resp(format!("failed to serialize probe response: {err}")),
-            }
-        }
-        PEER_OP_SYNC_MAINTENANCE => {
-            let mut req: PeerSyncMaintenanceRequest = match serde_json::from_str(payload) {
-                Ok(req) => req,
-                Err(err) => return err_resp(format!("invalid sync_maintenance payload: {err}")),
-            };
-            // Security & monotonic epoch invariants (`R-P0-2`, `R-P1-2`):
-            // 1. Always bind to this peer's own `configured_config_path`.
-            // 2. Ignore out-of-order RPCs carrying a stale `epoch`.
-            req.state.config_file_path = Some(runtime.configured_config_path.display().to_string());
-            let should_apply = {
-                let current = runtime.maintenance.read();
-                req.state.epoch >= current.epoch
-            };
-            if should_apply {
-                let active = req.state.active;
-                let has_pending_commit = req.state.pending_commit.is_some();
-                *runtime.maintenance.write() = req.state;
-                set_cutover_write_fence(&runtime, has_pending_commit);
-                let rt_clone = runtime.clone();
-                let _ = tokio::task::spawn_blocking(move || sync_local_sidecar_lock(&rt_clone, active)).await;
-                if !active {
-                    trigger_fleet_capability_probe_refresh();
-                }
-            }
-            ok_resp(None)
-        }
-        PEER_OP_PREPARE_CONFIG => {
-            let req: PeerPrepareConfigRequest = match serde_json::from_str(payload) {
-                Ok(req) => req,
-                Err(err) => return err_resp(format!("invalid prepare_config payload: {err}")),
-            };
-            if let Err(cap_err) = estimate_volume_expansion_count(&req.volumes) {
-                return err_resp(cap_err);
-            }
-            match prepare_and_verify_local_config_file(&runtime, &req.volumes, req.persist_config, &req.expected_topologies).await
-            {
-                Ok(sha) => {
-                    let json = serde_json::to_string(&PeerPrepareConfigResponse {
-                        verified: true,
-                        config_sha256: sha,
-                    })
-                    .ok();
-                    ok_resp(json)
-                }
-                Err(err) => err_resp(err),
-            }
-        }
-        PEER_OP_ROLLBACK_CONFIG => {
-            rollback_local_config_file(&runtime).await;
-            ok_resp(None)
-        }
-        PEER_OP_COMMIT => {
-            if test_fault_enabled("fail_peer_commit") {
-                return err_resp("injected peer commit failure".to_string());
-            }
-
-            let req: PeerCommitRequest = match serde_json::from_str(payload) {
-                Ok(req) => req,
-                Err(err) => return err_resp(format!("invalid commit payload: {err}")),
-            };
-            if let Err(cap_err) = estimate_volume_expansion_count(&req.volumes) {
-                return err_resp(cap_err);
-            }
-
-            // Guarantee startup config file persistence & verification on this peer
-            // even during retry/resume of a peer that was temporarily unreachable during Phase 1.
-            if let Err(err) =
-                prepare_and_verify_local_config_file(&runtime, &req.volumes, req.persist_config, &req.expected_topologies).await
-            {
-                return err_resp(format!("peer startup configuration persistence/verification failed: {err}"));
-            }
-
-            // Keep conflicting-generation write fence armed on this peer (including newly
-            // joining peers) until the coordinator confirms ALL peers converged and broadcasts
-            // `PEER_OP_SYNC_MAINTENANCE` with `pending_commit: None`.
-            if req.commit_epoch > 0 {
-                set_cutover_write_fence(&runtime, true);
-            }
-
-            let existing_store = runtime.server_ctx.installed_object_store();
-            let commit_sdc = locked_set_drive_count_for_commit(existing_store.as_deref(), &req.expected_topologies);
-            let (target_endpoints, target_setup_type) = match EndpointServerPools::from_volumes_with_set_drive_count(
-                &runtime.server_address,
-                req.volumes.clone(),
-                commit_sdc,
-            )
-            .await
-            {
-                Ok(parsed) => parsed,
-                Err(err) => return err_resp(format!("peer endpoint parse failed: {err}")),
-            };
-            let target_cmds: Vec<String> = target_endpoints.as_ref().iter().map(|p| p.cmd_line.clone()).collect();
-
-            // Newly added pool nodes start in `pool_join_standby` with the expanded
-            // target volumes already configured. Wake them immediately and wait until
-            // object store, AppContext, AND distributed NotificationSys are installed.
-            let store = match existing_store {
-                Some(s) => s,
-                None => {
-                    let configured = runtime.active_volumes.read().clone();
-                    let configured_matches =
-                        EndpointServerPools::from_volumes_with_set_drive_count(&runtime.server_address, configured, commit_sdc)
-                            .await
-                            .ok()
-                            .is_some_and(|(eps, _)| {
-                                let cmds: Vec<String> = eps.as_ref().iter().map(|p| p.cmd_line.clone()).collect();
-                                cmds == target_cmds
-                            });
-                    if !configured_matches {
-                        return err_resp(
-                            "joining peer is not yet initialized and its volumes do not match commit target".to_string(),
-                        );
-                    }
-                    if let Some(target) = runtime.server_ctx.bootstrap_target() {
-                        target.notify_pool_join_wakeup();
-                    }
-                    let deadline = tokio::time::Instant::now() + JOINING_PEER_STANDBY_WAIT;
-                    let mut ticks = 0u32;
-                    loop {
-                        let store_ready = runtime.server_ctx.installed_object_store();
-                        let app_ready = runtime.server_ctx.installed_app_context().is_some();
-                        let notif_ready = target_setup_type != SetupType::DistErasure
-                            || current_notification_system().is_some()
-                            || get_global_notification_sys().is_some();
-                        if let Some(ready_store) = store_ready
-                            && app_ready
-                            && notif_ready
-                        {
-                            break ready_store;
+                };
+                // Security invariant (`R-P0-2`): ALWAYS read this peer's own configured
+                // `RUSTFS_CONFIG_FILE`, ignoring any peer-supplied `config_file_path`.
+                let mut resp = local_probe_response(&runtime).await;
+                // Bidirectional startup drift detection: if this node is still in cold
+                // startup (store not yet initialized and maintenance inactive), check
+                // any sender topology/EC/width attached to an incoming startup probe so
+                // a drifted peer that exits quickly cannot go unobserved.
+                if resolve_store(&runtime).is_err()
+                    && !resp.maintenance_active
+                    && (probe_req.sender_effective_standard_parity.is_some()
+                        || probe_req.sender_effective_rrs_parity.is_some()
+                        || probe_req.sender_erasure_set_drive_count.is_some()
+                        || !probe_req.sender_active_pool_topologies.is_empty())
+                {
+                    let sender_label = probe_req.sender_host.as_deref().unwrap_or("peer");
+                    let drift = compare_startup_peer_topology(
+                        sender_label,
+                        &resp.active_pool_topologies,
+                        resp.effective_standard_parity,
+                        resp.effective_rrs_parity,
+                        resp.active_pool_topologies.first().map(|p| p.drives_per_set),
+                        resp.erasure_set_drive_count,
+                        &probe_req.sender_active_pool_topologies,
+                        probe_req.sender_effective_standard_parity,
+                        probe_req.sender_effective_rrs_parity,
+                        probe_req.sender_erasure_set_drive_count,
+                        false,
+                    );
+                    if !drift.is_empty() {
+                        let msg = drift.join("; ");
+                        let mut guard = runtime.startup_peer_drift_error.write();
+                        if guard.is_none() {
+                            *guard = Some(msg);
                         }
-                        if tokio::time::Instant::now() >= deadline {
+                        resp.startup_drift_detected = guard.clone();
+                    }
+                }
+                match serde_json::to_string(&resp) {
+                    Ok(json) => ok_resp(Some(json)),
+                    Err(err) => err_resp(format!("failed to serialize probe response: {err}")),
+                }
+            }
+            PEER_OP_SYNC_MAINTENANCE => {
+                let mut req: PeerSyncMaintenanceRequest = match serde_json::from_str(payload) {
+                    Ok(req) => req,
+                    Err(err) => return err_resp(format!("invalid sync_maintenance payload: {err}")),
+                };
+                // Security & monotonic epoch invariants (`R-P0-2`, `R-P1-2`):
+                // 1. Always bind to this peer's own `configured_config_path`.
+                // 2. Ignore out-of-order RPCs carrying a stale `epoch`.
+                req.state.config_file_path = Some(runtime.configured_config_path.display().to_string());
+                let should_apply = {
+                    let current = runtime.maintenance.read();
+                    req.state.epoch >= current.epoch
+                };
+                if should_apply {
+                    let active = req.state.active;
+                    let has_pending_commit = req.state.pending_commit.is_some();
+                    *runtime.maintenance.write() = req.state;
+                    set_cutover_write_fence(&runtime, has_pending_commit);
+                    let rt_clone = runtime.clone();
+                    let _ = tokio::task::spawn_blocking(move || sync_local_sidecar_lock(&rt_clone, active)).await;
+                    if !active {
+                        trigger_fleet_capability_probe_refresh();
+                    }
+                }
+                ok_resp(None)
+            }
+            PEER_OP_PREPARE_CONFIG => {
+                let req: PeerPrepareConfigRequest = match serde_json::from_str(payload) {
+                    Ok(req) => req,
+                    Err(err) => return err_resp(format!("invalid prepare_config payload: {err}")),
+                };
+                if let Err(cap_err) = estimate_volume_expansion_count(&req.volumes) {
+                    return err_resp(cap_err);
+                }
+                match prepare_and_verify_local_config_file(&runtime, &req.volumes, req.persist_config, &req.expected_topologies)
+                    .await
+                {
+                    Ok(sha) => {
+                        let json = serde_json::to_string(&PeerPrepareConfigResponse {
+                            verified: true,
+                            config_sha256: sha,
+                        })
+                        .ok();
+                        ok_resp(json)
+                    }
+                    Err(err) => err_resp(err),
+                }
+            }
+            PEER_OP_ROLLBACK_CONFIG => {
+                rollback_local_config_file(&runtime).await;
+                ok_resp(None)
+            }
+            PEER_OP_COMMIT => {
+                if test_fault_enabled("fail_peer_commit") {
+                    return err_resp("injected peer commit failure".to_string());
+                }
+
+                let req: PeerCommitRequest = match serde_json::from_str(payload) {
+                    Ok(req) => req,
+                    Err(err) => return err_resp(format!("invalid commit payload: {err}")),
+                };
+                if let Err(cap_err) = estimate_volume_expansion_count(&req.volumes) {
+                    return err_resp(cap_err);
+                }
+
+                // Guarantee startup config file persistence & verification on this peer
+                // even during retry/resume of a peer that was temporarily unreachable during Phase 1.
+                if let Err(err) =
+                    prepare_and_verify_local_config_file(&runtime, &req.volumes, req.persist_config, &req.expected_topologies)
+                        .await
+                {
+                    return err_resp(format!("peer startup configuration persistence/verification failed: {err}"));
+                }
+
+                // Keep conflicting-generation write fence armed on this peer (including newly
+                // joining peers) until the coordinator confirms ALL peers converged and broadcasts
+                // `PEER_OP_SYNC_MAINTENANCE` with `pending_commit: None`.
+                if req.commit_epoch > 0 {
+                    set_cutover_write_fence(&runtime, true);
+                }
+
+                let existing_store = runtime.server_ctx.installed_object_store();
+                let commit_sdc = locked_set_drive_count_for_commit(existing_store.as_deref(), &req.expected_topologies);
+                let (target_endpoints, target_setup_type) = match EndpointServerPools::from_volumes_with_set_drive_count(
+                    &runtime.server_address,
+                    req.volumes.clone(),
+                    commit_sdc,
+                )
+                .await
+                {
+                    Ok(parsed) => parsed,
+                    Err(err) => return err_resp(format!("peer endpoint parse failed: {err}")),
+                };
+                let target_cmds: Vec<String> = target_endpoints.as_ref().iter().map(|p| p.cmd_line.clone()).collect();
+
+                // Newly added pool nodes start in `pool_join_standby` with the expanded
+                // target volumes already configured. Wake them immediately and wait until
+                // object store, AppContext, AND distributed NotificationSys are installed.
+                let store = match existing_store {
+                    Some(s) => s,
+                    None => {
+                        let configured = runtime.active_volumes.read().clone();
+                        let configured_matches = EndpointServerPools::from_volumes_with_set_drive_count(
+                            &runtime.server_address,
+                            configured,
+                            commit_sdc,
+                        )
+                        .await
+                        .ok()
+                        .is_some_and(|(eps, _)| {
+                            let cmds: Vec<String> = eps.as_ref().iter().map(|p| p.cmd_line.clone()).collect();
+                            cmds == target_cmds
+                        });
+                        if !configured_matches {
                             return err_resp(
-                                "joining peer timed out waiting for full post-startup readiness after pool.bin commit"
-                                    .to_string(),
+                                "joining peer is not yet initialized and its volumes do not match commit target".to_string(),
                             );
                         }
-                        ticks = ticks.saturating_add(1);
-                        if ticks.is_multiple_of(10)
-                            && let Some(target) = runtime.server_ctx.bootstrap_target()
-                        {
+                        if let Some(target) = runtime.server_ctx.bootstrap_target() {
                             target.notify_pool_join_wakeup();
                         }
-                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        let deadline = tokio::time::Instant::now() + JOINING_PEER_STANDBY_WAIT;
+                        let mut ticks = 0u32;
+                        loop {
+                            let store_ready = runtime.server_ctx.installed_object_store();
+                            let app_ready = runtime.server_ctx.installed_app_context().is_some();
+                            let notif_ready = target_setup_type != SetupType::DistErasure
+                                || current_notification_system().is_some()
+                                || get_global_notification_sys().is_some();
+                            if let Some(ready_store) = store_ready
+                                && app_ready
+                                && notif_ready
+                            {
+                                break ready_store;
+                            }
+                            if tokio::time::Instant::now() >= deadline {
+                                return err_resp(
+                                    "joining peer timed out waiting for full post-startup readiness after pool.bin commit"
+                                        .to_string(),
+                                );
+                            }
+                            ticks = ticks.saturating_add(1);
+                            if ticks.is_multiple_of(10)
+                                && let Some(target) = runtime.server_ctx.bootstrap_target()
+                            {
+                                target.notify_pool_join_wakeup();
+                            }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
                     }
-                }
-            };
-
-            // Idempotent commit: if this peer already converged to the exact target
-            // pool topology (e.g. a newly joined node or retry), align generation,
-            // clear maintenance state, and report success without redundant cutover.
-            let current_endpoints = resolve_active_endpoints(&store);
-            let current_cmds: Vec<String> = current_endpoints.as_ref().iter().map(|p| p.cmd_line.clone()).collect();
-            if current_cmds == target_cmds {
-                let converged_gen = if let Some(expected_gen) = req.expected_target_generation {
-                    store.sync_topology_generation_at_least(expected_gen)
-                } else {
-                    store.topology_generation()
                 };
-                *runtime.staged_config_rollback.lock() = None;
-                {
-                    let mut state = runtime.maintenance.write();
-                    if req.commit_epoch > 0 {
-                        state.epoch = state.epoch.max(req.commit_epoch);
+
+                // Idempotent commit: if this peer already converged to the exact target
+                // pool topology (e.g. a newly joined node or retry), align generation,
+                // clear maintenance state, and report success without redundant cutover.
+                let current_endpoints = resolve_active_endpoints(&store);
+                let current_cmds: Vec<String> = current_endpoints.as_ref().iter().map(|p| p.cmd_line.clone()).collect();
+                if current_cmds == target_cmds {
+                    let converged_gen = if let Some(expected_gen) = req.expected_target_generation {
+                        store.sync_topology_generation_at_least(expected_gen)
                     } else {
-                        *runtime.config_file_lock.lock() = None;
-                        state.active = false;
-                        state.config_locked = false;
-                        state.mode = None;
-                        state.pending_commit = None;
-                        set_cutover_write_fence(&runtime, false);
-                    }
-                    state.last_reload_at = Some(now_rfc3339());
-                    state.last_reload_generation = Some(converged_gen);
-                    state.last_error = None;
-                }
-                let json = serde_json::to_string(&PeerCommitResponse {
-                    generation: converged_gen,
-                    pool_count: target_cmds.len(),
-                    config_persisted_verified: true,
-                })
-                .ok();
-                return ok_resp(json);
-            }
-
-            let peer_is_elected_writer = target_endpoints
-                .as_ref()
-                .first()
-                .and_then(|pool| pool.endpoints.as_ref().first())
-                .is_some_and(|ep| ep.is_local);
-            let joining_peers = if req.mode == TopologyReloadMode::Expand && peer_is_elected_writer {
-                let joining_hosts = joining_peer_hosts(&current_endpoints, &target_endpoints);
-                let notification_sys = current_notification_system().or_else(get_global_notification_sys);
-                build_peer_clients_for_endpoints(&target_endpoints, notification_sys.as_ref())
-                    .into_iter()
-                    .filter(|(host, _, _)| joining_hosts.contains(host))
-                    .map(|(host, _, client)| (host, client))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-
-            match apply_local_topology_cutover_with_barrier(
-                &runtime,
-                &store,
-                target_endpoints,
-                target_setup_type,
-                req.mode,
-                req.volumes,
-                joining_peers,
-                Some(payload.to_string()),
-                req.expected_target_generation,
-            )
-            .await
-            {
-                Ok((_, new_gen, _, new_pool_count, _)) => {
+                        store.topology_generation()
+                    };
                     *runtime.staged_config_rollback.lock() = None;
                     {
                         let mut state = runtime.maintenance.write();
@@ -5977,22 +5950,82 @@ pub(crate) async fn handle_peer_pool_reload_signal(
                             set_cutover_write_fence(&runtime, false);
                         }
                         state.last_reload_at = Some(now_rfc3339());
-                        state.last_reload_generation = Some(new_gen);
+                        state.last_reload_generation = Some(converged_gen);
                         state.last_error = None;
                     }
                     let json = serde_json::to_string(&PeerCommitResponse {
-                        generation: new_gen,
-                        pool_count: new_pool_count,
+                        generation: converged_gen,
+                        pool_count: target_cmds.len(),
                         config_persisted_verified: true,
                     })
                     .ok();
-                    ok_resp(json)
+                    return ok_resp(json);
                 }
-                Err(err) => err_resp(err.to_string()),
+
+                let peer_is_elected_writer = target_endpoints
+                    .as_ref()
+                    .first()
+                    .and_then(|pool| pool.endpoints.as_ref().first())
+                    .is_some_and(|ep| ep.is_local);
+                let joining_peers = if req.mode == TopologyReloadMode::Expand && peer_is_elected_writer {
+                    let joining_hosts = joining_peer_hosts(&current_endpoints, &target_endpoints);
+                    let notification_sys = current_notification_system().or_else(get_global_notification_sys);
+                    build_peer_clients_for_endpoints(&target_endpoints, notification_sys.as_ref())
+                        .into_iter()
+                        .filter(|(host, _, _)| joining_hosts.contains(host))
+                        .map(|(host, _, client)| (host, client))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+
+                match apply_local_topology_cutover_with_barrier(
+                    &runtime,
+                    &store,
+                    target_endpoints,
+                    target_setup_type,
+                    req.mode,
+                    req.volumes,
+                    joining_peers,
+                    Some(payload.to_string()),
+                    req.expected_target_generation,
+                )
+                .await
+                {
+                    Ok((_, new_gen, _, new_pool_count, _)) => {
+                        *runtime.staged_config_rollback.lock() = None;
+                        {
+                            let mut state = runtime.maintenance.write();
+                            if req.commit_epoch > 0 {
+                                state.epoch = state.epoch.max(req.commit_epoch);
+                            } else {
+                                *runtime.config_file_lock.lock() = None;
+                                state.active = false;
+                                state.config_locked = false;
+                                state.mode = None;
+                                state.pending_commit = None;
+                                set_cutover_write_fence(&runtime, false);
+                            }
+                            state.last_reload_at = Some(now_rfc3339());
+                            state.last_reload_generation = Some(new_gen);
+                            state.last_error = None;
+                        }
+                        let json = serde_json::to_string(&PeerCommitResponse {
+                            generation: new_gen,
+                            pool_count: new_pool_count,
+                            config_persisted_verified: true,
+                        })
+                        .ok();
+                        ok_resp(json)
+                    }
+                    Err(err) => err_resp(err.to_string()),
+                }
             }
+            other => err_resp(format!("unsupported pool reload signal operation: `{other}`")),
         }
-        other => err_resp(format!("unsupported pool reload signal operation: `{other}`")),
     }
+    .boxed()
+    .await
 }
 
 fn is_bare_local_promotion_pool_match(peer_pool: &PeerPoolTopologyFingerprint, local_pool: &PeerPoolTopologyFingerprint) -> bool {
@@ -6126,6 +6159,7 @@ pub(crate) async fn verify_startup_peer_topology_agreement_pre_store(
     _instance_ctx: &Arc<InstanceContext>,
     shutdown_token: &CancellationToken,
 ) -> std::io::Result<()> {
+    async move {
     let Ok(runtime) = resolve_runtime(Some(slot)) else {
         return Ok(());
     };
@@ -6315,6 +6349,9 @@ pub(crate) async fn verify_startup_peer_topology_agreement_pre_store(
             _ = tokio::time::sleep(STARTUP_PEER_RETRY_INTERVAL) => {}
         }
     }
+    }
+    .boxed()
+    .await
 }
 
 #[cfg(test)]

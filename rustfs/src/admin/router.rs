@@ -32,6 +32,7 @@ use crate::license::license_check;
 #[cfg(test)]
 use crate::server::is_table_catalog_path;
 use crate::server::{ADMIN_PREFIX, HEALTH_PREFIX, HEALTH_READY_PATH, is_control_plane_route, is_sts_query_request};
+use futures::FutureExt as _;
 use http::HeaderValue;
 use http::header::HeaderName;
 use hyper::HeaderMap;
@@ -862,7 +863,7 @@ pub(crate) async fn serve_object_lambda(
     bucket: &str,
     object: &str,
 ) -> rustfs_s3_types::S3Result<AdminResponse> {
-    Box::pin(handle_object_lambda_request(envelope, bucket, object)).await
+    handle_object_lambda_request(envelope, bucket, object).boxed().await
 }
 
 pub struct S3Router<T> {

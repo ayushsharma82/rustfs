@@ -684,7 +684,7 @@ impl DefaultObjectUsecase {
         input: DeleteBatchInput,
     ) -> S3Result<DeleteBatchOutput> {
         let owner = self.clone();
-        run_owned_mutation(async move { Box::pin(owner.execute_delete_objects_owned(envelope, input)).await }).await
+        run_owned_mutation(async move { owner.execute_delete_objects_owned(envelope, input).boxed().await }).await
     }
 
     async fn execute_delete_objects_owned(
@@ -1317,8 +1317,13 @@ impl DefaultObjectUsecase {
         version_id: Option<String>,
     ) -> rustfs_s3_types::S3Result<gateway_dto::DeleteObjectOutput> {
         let owner = self.clone();
-        run_owned_mutation(async move { Box::pin(owner.execute_delete_object_owned(envelope, bucket, key, version_id)).await })
-            .await
+        run_owned_mutation(async move {
+            owner
+                .execute_delete_object_owned(envelope, bucket, key, version_id)
+                .boxed()
+                .await
+        })
+        .await
     }
 
     async fn execute_delete_object_owned(
@@ -1463,7 +1468,7 @@ impl DefaultObjectUsecase {
         // A version purge needs the original marker identity for replication.
         let need_eager_pre_stat = opts.http_preconditions.is_some() || opts.version_id.is_some();
         let existing_object_info = if need_eager_pre_stat {
-            match Box::pin(store.get_object_info_for_delete(&bucket, &key, &opts)).await {
+            match store.get_object_info_for_delete(&bucket, &key, &opts).boxed().await {
                 Ok(obj_info) => Some(obj_info),
                 Err(err) => {
                     // If object not found, allow deletion to proceed (will return 204 No Content)
@@ -1531,7 +1536,7 @@ impl DefaultObjectUsecase {
                     if matches!(&err, StorageError::PrefixAccessDenied(_, _)) {
                         let existing_object_info = match existing_object_info {
                             Some(info) => Some(info),
-                            None => Box::pin(store.get_object_info_for_delete(&bucket, &key, &opts)).await.ok(),
+                            None => store.get_object_info_for_delete(&bucket, &key, &opts).boxed().await.ok(),
                         };
                         if let Some(existing_object_info) = existing_object_info.as_ref()
                             && let Some(reason) =

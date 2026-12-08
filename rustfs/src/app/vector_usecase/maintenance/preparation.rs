@@ -6,6 +6,7 @@
 use super::*;
 use crate::app::object::ManagedMaintenancePreparationPurpose;
 use crate::table_catalog::*;
+use futures::FutureExt as _;
 use std::collections::BTreeMap;
 use std::num::{NonZeroU16, NonZeroUsize};
 
@@ -106,7 +107,11 @@ impl MaintenanceExecutor {
                 resource,
                 kind,
                 expected_head,
-            } => self.prepare_gc(catalog, resource, kind, *expected_head, control).await,
+            } => {
+                self.prepare_gc(catalog, resource, kind, *expected_head, control)
+                    .boxed()
+                    .await
+            }
         }
     }
 

@@ -479,404 +479,435 @@ impl DefaultObjectUsecase {
         Ok(response)
     }
 
-    pub(crate) async fn execute_head_object(
-        &self,
+    pub(crate) fn execute_head_object<'a>(
+        &'a self,
         mut envelope: RequestEnvelope,
         input: gateway_dto::HeadObjectInput,
-    ) -> S3Result<Answered<HeadObjectOutputFacts>> {
+    ) -> futures::future::BoxFuture<'a, S3Result<Answered<HeadObjectOutputFacts>>> {
         envelope.check_list_bucket_on_missing_key = input.version_id.is_none();
-        self.execute_head_object_fields(envelope, input.into()).await
+        self.execute_head_object_fields(envelope, input.into())
     }
 
-    #[instrument(level = "debug", skip(self, req, input))]
-    pub(crate) async fn execute_head_object_fields(
-        &self,
+    pub(crate) fn execute_head_object_fields<'a>(
+        &'a self,
         mut req: RequestEnvelope,
         input: HeadObjectFields,
-    ) -> S3Result<Answered<HeadObjectOutputFacts>> {
-        if let Some(context) = &self.context {
-            let _ = context.object_store();
-        }
+    ) -> futures::future::BoxFuture<'a, S3Result<Answered<HeadObjectOutputFacts>>> {
+        tracing::Instrument::instrument(
+            async move {
+                if let Some(context) = &self.context {
+                    let _ = context.object_store();
+                }
 
-        let mut helper = OperationHelper::from_view(&req.audit_view(), EventName::ObjectAccessedHead, S3Operation::HeadObject)
-            .suppress_event();
-        let HeadObjectFields {
-            bucket,
-            key,
-            version_id,
-            part_number: raw_part_number,
-            range,
-            sse_customer_key,
-            sse_customer_key_md5,
-        } = input;
-        // Validate object key
-        validate_object_key(&key, "HEAD")?;
-        // Parse part number from Option<i32> to Option<usize> with validation
-        let part_number: Option<usize> = parse_part_number_i32_to_usize(raw_part_number, "HEAD")?;
+                let mut helper =
+                    OperationHelper::from_view(&req.audit_view(), EventName::ObjectAccessedHead, S3Operation::HeadObject)
+                        .suppress_event();
+                let HeadObjectFields {
+                    bucket,
+                    key,
+                    version_id,
+                    part_number: raw_part_number,
+                    range,
+                    sse_customer_key,
+                    sse_customer_key_md5,
+                } = input;
+                // Validate object key
+                validate_object_key(&key, "HEAD")?;
+                // Parse part number from Option<i32> to Option<usize> with validation
+                let part_number: Option<usize> = parse_part_number_i32_to_usize(raw_part_number, "HEAD")?;
 
-        let rs = range.map(byte_range_to_http_range_spec).transpose()?;
+                let rs = range.map(byte_range_to_http_range_spec).transpose()?;
 
-        if rs.is_some() && part_number.is_some() {
-            return Err(s3_error!(InvalidArgument, "range and part_number invalid"));
-        }
+                if rs.is_some() && part_number.is_some() {
+                    return Err(s3_error!(InvalidArgument, "range and part_number invalid"));
+                }
 
-        // Establish bucket existence before any bucket-metadata work (matches
-        // PUT/GET): nonexistent buckets fail here instead of paying the
-        // versioning lookup in get_opts first. Resolve the store through the
-        // request-bound server context (backlog#1052 S6), not the
-        // process-global handle.
-        let Some(store) = self.object_store() else {
-            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
-        };
-        validate_bucket_exists(&store, &bucket).await?;
+                // Establish bucket existence before any bucket-metadata work (matches
+                // PUT/GET): nonexistent buckets fail here instead of paying the
+                // versioning lookup in get_opts first. Resolve the store through the
+                // request-bound server context (backlog#1052 S6), not the
+                // process-global handle.
+                let Some(store) = self.object_store() else {
+                    return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
+                };
+                validate_bucket_exists(&store, &bucket).await?;
 
-        if version_id.is_none()
-            && let Some(kind) = veeam_sosapi::handled_kind(&key)
-        {
-            let response = self
-                .serve_veeam_sosapi_head(&req, &bucket, &store, kind, part_number, rs.as_ref())
-                .await?;
-            let result = Ok(response);
-            complete_read(helper, &result);
-            return result;
-        }
+                if version_id.is_none()
+                    && let Some(kind) = veeam_sosapi::handled_kind(&key)
+                {
+                    let response = self
+                        .serve_veeam_sosapi_head(&req, &bucket, &store, kind, part_number, rs.as_ref())
+                        .await?;
+                    let result = Ok(response);
+                    complete_read(helper, &result);
+                    return result;
+                }
 
-        let mut opts: ObjectOptions = get_opts(&bucket, &key, version_id.clone(), part_number, req.headers())
-            .await
-            .map_err(ApiError::from)?;
-        if is_lockless_cache_bucket(&bucket) {
-            // See the GetObject path: cache objects never change once written.
-            opts.no_lock = true;
-            opts.metadata_cache_safe = true;
-        }
-        let opts = internal_object_info_lookup_opts(opts);
+                let mut opts: ObjectOptions = get_opts(&bucket, &key, version_id.clone(), part_number, req.headers())
+                    .await
+                    .map_err(ApiError::from)?;
+                if is_lockless_cache_bucket(&bucket) {
+                    // See the GetObject path: cache objects never change once written.
+                    opts.no_lock = true;
+                    opts.metadata_cache_safe = true;
+                }
+                let opts = internal_object_info_lookup_opts(opts);
 
-        prepare_odm_read_generation(&store, &mut req, &bucket).await;
+                prepare_odm_read_generation(&store, &mut req, &bucket).await;
 
-        let lookup = store.get_object_info_for_delete(&bucket, &key, &opts).await;
-        // Single classification point for the on-demand migration gate
-        // (rustfs/backlog#2155): a not-found error or a latest delete marker.
-        let odm_miss = odm_local_miss(lookup.as_ref());
-        let info = match lookup {
-            Ok(info) => info,
-            Err(err) => {
-                if is_err_object_not_found(&err) || is_err_version_not_found(&err) {
-                    if is_dir_object(&key) {
-                        let has_children = match probe_prefix_has_children(store, &bucket, &key, false).await {
-                            Ok(has_children) => has_children,
-                            Err(e) => {
-                                error!(bucket, key, error = %e, "Failed to probe children for prefix");
-                                false
-                            }
-                        };
-                        let msg = head_prefix_not_found_message(&bucket, &key, has_children);
-                        return finish_object_read_error(&mut req, helper, S3Error::with_message(S3ErrorCode::NoSuchKey, msg))
-                            .await;
-                    }
-                    // Active-active replication lag window: an object missing
-                    // locally may still be served by proxying the HEAD to a
-                    // replication target (backlog#1675 P1-5).
-                    let proxy = if req.object_tag_conditions().is_none() {
-                        Box::pin(Self::proxy_head_object_to_replication_targets(
-                            &store,
-                            &req,
-                            &bucket,
-                            &key,
-                            &opts,
-                            raw_part_number,
-                        ))
-                        .await
-                    } else {
-                        Ok(None)
-                    };
-                    let marker_error = match proxy {
-                        Ok(Some((output, remote_tag_count))) => {
-                            let mut response = read_answer(&bucket, req.method(), req.headers(), output).await;
-                            if let Some(tag_count) = remote_tag_count.and_then(|count| usize::try_from(count).ok()) {
-                                let replication_check = replication_request_authorized(&req)
-                                    && get_header(req.headers(), SUFFIX_SOURCE_REPLICATION_CHECK).as_deref() == Some("true");
-                                maybe_insert_head_tag_count_header(
-                                    &req,
-                                    &mut response.headers,
-                                    tag_count,
-                                    version_id.is_some(),
-                                    replication_check,
+                let lookup = store.get_object_info_for_delete(&bucket, &key, &opts).await;
+                // Single classification point for the on-demand migration gate
+                // (rustfs/backlog#2155): a not-found error or a latest delete marker.
+                let odm_miss = odm_local_miss(lookup.as_ref());
+                let info = match lookup {
+                    Ok(info) => info,
+                    Err(err) => {
+                        if is_err_object_not_found(&err) || is_err_version_not_found(&err) {
+                            if is_dir_object(&key) {
+                                let has_children = match probe_prefix_has_children(store, &bucket, &key, false).await {
+                                    Ok(has_children) => has_children,
+                                    Err(e) => {
+                                        error!(bucket, key, error = %e, "Failed to probe children for prefix");
+                                        false
+                                    }
+                                };
+                                let msg = head_prefix_not_found_message(&bucket, &key, has_children);
+                                return finish_object_read_error(
+                                    &mut req,
+                                    helper,
+                                    S3Error::with_message(S3ErrorCode::NoSuchKey, msg),
                                 )
-                                .await?;
-                            }
-                            let result = Ok(response);
-                            complete_read(helper.version_id(version_id.unwrap_or_default()), &result);
-                            return result;
-                        }
-                        Ok(None) => None,
-                        Err(ReplicationProxyBlocked::LocalDeletion(error)) if opts.version_id.is_none() => Some(error),
-                        Err(blocked) => {
-                            return finish_object_read_error(&mut req, helper, blocked.into_error(|| ApiError::from(err).into()))
                                 .await;
+                            }
+                            // Active-active replication lag window: an object missing
+                            // locally may still be served by proxying the HEAD to a
+                            // replication target (backlog#1675 P1-5).
+                            let proxy = if req.object_tag_conditions().is_none() {
+                                Self::proxy_head_object_to_replication_targets(
+                                    &store,
+                                    &req,
+                                    &bucket,
+                                    &key,
+                                    &opts,
+                                    raw_part_number,
+                                )
+                                .boxed()
+                                .await
+                            } else {
+                                Ok(None)
+                            };
+                            let marker_error = match proxy {
+                                Ok(Some((output, remote_tag_count))) => {
+                                    let mut response = read_answer(&bucket, req.method(), req.headers(), output).await;
+                                    if let Some(tag_count) = remote_tag_count.and_then(|count| usize::try_from(count).ok()) {
+                                        let replication_check = replication_request_authorized(&req)
+                                            && get_header(req.headers(), SUFFIX_SOURCE_REPLICATION_CHECK).as_deref()
+                                                == Some("true");
+                                        maybe_insert_head_tag_count_header(
+                                            &req,
+                                            &mut response.headers,
+                                            tag_count,
+                                            version_id.is_some(),
+                                            replication_check,
+                                        )
+                                        .await?;
+                                    }
+                                    let result = Ok(response);
+                                    complete_read(helper.version_id(version_id.unwrap_or_default()), &result);
+                                    return result;
+                                }
+                                Ok(None) => None,
+                                Err(ReplicationProxyBlocked::LocalDeletion(error)) if opts.version_id.is_none() => Some(error),
+                                Err(blocked) => {
+                                    return finish_object_read_error(
+                                        &mut req,
+                                        helper,
+                                        blocked.into_error(|| ApiError::from(err).into()),
+                                    )
+                                    .await;
+                                }
+                            };
+                            let odm_miss = if marker_error.is_some() {
+                                Some(OdmLocalMiss::DeleteMarker)
+                            } else {
+                                odm_miss
+                            };
+                            if let Some(miss) = odm_miss
+                                && let Some(result) = Self::on_demand_migration_head(&req, &store, &bucket, &key, &opts, miss)
+                                    .boxed()
+                                    .await
+                            {
+                                return Self::finish_on_demand_migration_head(&mut req, &bucket, helper, result).await;
+                            }
+                            let error = match marker_error {
+                                Some(error) => error,
+                                None => {
+                                    enrich_delete_marker_read_error(&store, &bucket, &key, &opts, ApiError::from(err).into())
+                                        .await
+                                }
+                            };
+                            return finish_object_read_error(&mut req, helper, error).await;
                         }
-                    };
-                    let odm_miss = if marker_error.is_some() {
-                        Some(OdmLocalMiss::DeleteMarker)
-                    } else {
-                        odm_miss
-                    };
+                        // Other errors, such as insufficient permissions, still return the original error
+                        let error =
+                            enrich_delete_marker_read_error(&store, &bucket, &key, &opts, ApiError::from(err).into()).await;
+                        return finish_object_read_error(&mut req, helper, error).await;
+                    }
+                };
+                if let Some(error) = local_replication_delete_error(&info, opts.version_id.as_deref()) {
                     if let Some(miss) = odm_miss
-                        && let Some(result) =
-                            Box::pin(Self::on_demand_migration_head(&req, &store, &bucket, &key, &opts, miss)).await
+                        && let Some(result) = Self::on_demand_migration_head(&req, &store, &bucket, &key, &opts, miss)
+                            .boxed()
+                            .await
                     {
                         return Self::finish_on_demand_migration_head(&mut req, &bucket, helper, result).await;
                     }
-                    let error = match marker_error {
-                        Some(error) => error,
-                        None => enrich_delete_marker_read_error(&store, &bucket, &key, &opts, ApiError::from(err).into()).await,
-                    };
                     return finish_object_read_error(&mut req, helper, error).await;
                 }
-                // Other errors, such as insufficient permissions, still return the original error
-                let error = enrich_delete_marker_read_error(&store, &bucket, &key, &opts, ApiError::from(err).into()).await;
-                return finish_object_read_error(&mut req, helper, error).await;
-            }
-        };
-        if let Some(error) = local_replication_delete_error(&info, opts.version_id.as_deref()) {
-            if let Some(miss) = odm_miss
-                && let Some(result) = Box::pin(Self::on_demand_migration_head(&req, &store, &bucket, &key, &opts, miss)).await
-            {
-                return Self::finish_on_demand_migration_head(&mut req, &bucket, helper, result).await;
-            }
-            return finish_object_read_error(&mut req, helper, error).await;
-        }
-        // An authorized replication convergence check only needs etag/size/mtime
-        // to compare source and replica; it holds no customer key, so the SSE-C
-        // read validation is skipped for it (and only it).
-        let replication_check = replication_request_authorized(&req)
-            && get_header(req.headers(), SUFFIX_SOURCE_REPLICATION_CHECK).as_deref() == Some("true");
-        if !replication_check {
-            validate_sse_headers_for_read(&info.user_defined, req.headers())?;
+                // An authorized replication convergence check only needs etag/size/mtime
+                // to compare source and replica; it holds no customer key, so the SSE-C
+                // read validation is skipped for it (and only it).
+                let replication_check = replication_request_authorized(&req)
+                    && get_header(req.headers(), SUFFIX_SOURCE_REPLICATION_CHECK).as_deref() == Some("true");
+                if !replication_check {
+                    validate_sse_headers_for_read(&info.user_defined, req.headers())?;
 
-            // Validate SSE-C: if the object was encrypted with a customer-provided key,
-            // the caller must supply the matching key even for HEAD requests (per S3 spec).
-            validate_ssec_for_read(&info.user_defined, sse_customer_key.as_ref(), sse_customer_key_md5.as_ref())?;
-        }
+                    // Validate SSE-C: if the object was encrypted with a customer-provided key,
+                    // the caller must supply the matching key even for HEAD requests (per S3 spec).
+                    validate_ssec_for_read(&info.user_defined, sse_customer_key.as_ref(), sse_customer_key_md5.as_ref())?;
+                }
 
-        // The ETag this response carries is the one the conditions are compared
-        // with: it is the only one a client has seen for this object.
-        let response_etag =
-            crate::storage::sse::read_response_etag(&bucket, &key, &info.user_defined, info.etag.as_deref()).await;
-        let conditions = check_preconditions_with_etag(req.headers(), &info, response_etag.as_deref());
-        if conditions.is_err() && !replication_check {
-            let principal = SseKmsPrincipal::from_request(&req);
-            crate::storage::sse::validate_conditional_read(&bucket, &key, &info.user_defined, req.headers(), principal.as_ref())
-                .await?;
-        }
-        conditions?;
+                // The ETag this response carries is the one the conditions are compared
+                // with: it is the only one a client has seen for this object.
+                let response_etag =
+                    crate::storage::sse::read_response_etag(&bucket, &key, &info.user_defined, info.etag.as_deref()).await;
+                let conditions = check_preconditions_with_etag(req.headers(), &info, response_etag.as_deref());
+                if conditions.is_err() && !replication_check {
+                    let principal = SseKmsPrincipal::from_request(&req);
+                    crate::storage::sse::validate_conditional_read(
+                        &bucket,
+                        &key,
+                        &info.user_defined,
+                        req.headers(),
+                        principal.as_ref(),
+                    )
+                    .await?;
+                }
+                conditions?;
 
-        // Compute x-amz-expiration header from lifecycle prediction (before info is partially moved)
-        let expiration_header = resolve_put_object_expiration(&bucket, &info).await;
-        // Clone ObjectInfo for event notification only when an event will
-        // actually be built — the clone is expensive for multipart objects.
-        let event_info = helper.wants_object_info().then(|| info.clone());
-        let content_type = info.content_type.clone();
-        let last_modified = info.mod_time.map(timestamp);
+                // Compute x-amz-expiration header from lifecycle prediction (before info is partially moved)
+                let expiration_header = resolve_put_object_expiration(&bucket, &info).await;
+                // Clone ObjectInfo for event notification only when an event will
+                // actually be built — the clone is expensive for multipart objects.
+                let event_info = helper.wants_object_info().then(|| info.clone());
+                let content_type = info.content_type.clone();
+                let last_modified = info.mod_time.map(timestamp);
 
-        let content_length = info.get_actual_size().map_err(|e| {
-            error!(error = %e, "Failed to resolve actual object size");
-            ApiError::from(e)
-        })?;
+                let content_length = info.get_actual_size().map_err(|e| {
+                    error!(error = %e, "Failed to resolve actual object size");
+                    ApiError::from(e)
+                })?;
 
-        let metadata_map = &info.user_defined;
-        let HeadSseResponseFields {
-            server_side_encryption,
-            sse_customer_algorithm,
-            sse_customer_key_md5,
-            sse_kms_key_id,
-        } = head_sse_response_fields(metadata_map, sse_customer_key_md5.as_ref());
-        let storage_class = response_storage_class_name(&info, metadata_map);
-        // checksum: classify once; additional algorithms (XXHash3/64/128, SHA-512, MD5)
-        // land in `extra` and are emitted as raw headers below (s3s has no typed field).
-        let ResponseChecksums {
-            crc32: checksum_crc32,
-            crc32c: checksum_crc32c,
-            sha1: checksum_sha1,
-            sha256: checksum_sha256,
-            crc64nvme: checksum_crc64nvme,
-            checksum_type,
-            extra: extra_checksum_headers,
-        } = if let Some(checksum_mode) = req.headers().get(AMZ_CHECKSUM_MODE)
-            && checksum_mode.to_str().unwrap_or_default() == "ENABLED"
-            && rs.is_none()
-        {
-            let (checksums, is_multipart) = info
-                .decrypt_checksums(opts.part_number.unwrap_or(0), req.headers())
-                .map_err(ApiError::from)?;
-            classify_response_checksums(checksums, is_multipart)
-        } else {
-            ResponseChecksums::default()
-        };
-        // Extract standard HTTP headers from user_defined metadata
-        // Note: These headers are stored with lowercase keys by extract_metadata_from_mime
-        let cache_control = metadata_map.get("cache-control").cloned();
-        let content_disposition = metadata_map.get("content-disposition").cloned();
-        let content_language = metadata_map.get("content-language").cloned();
-        let website_redirect_location = metadata_map.get(AMZ_WEBSITE_REDIRECT_LOCATION).cloned();
-        let expires = info
-            .expires
-            .map(|expires| expires.format(RFC1123).map_err(S3Error::internal_error))
-            .transpose()?;
+                let metadata_map = &info.user_defined;
+                let HeadSseResponseFields {
+                    server_side_encryption,
+                    sse_customer_algorithm,
+                    sse_customer_key_md5,
+                    sse_kms_key_id,
+                } = head_sse_response_fields(metadata_map, sse_customer_key_md5.as_ref());
+                let storage_class = response_storage_class_name(&info, metadata_map);
+                // checksum: classify once; additional algorithms (XXHash3/64/128, SHA-512, MD5)
+                // land in `extra` and are emitted as raw headers below (s3s has no typed field).
+                let ResponseChecksums {
+                    crc32: checksum_crc32,
+                    crc32c: checksum_crc32c,
+                    sha1: checksum_sha1,
+                    sha256: checksum_sha256,
+                    crc64nvme: checksum_crc64nvme,
+                    checksum_type,
+                    extra: extra_checksum_headers,
+                } = if let Some(checksum_mode) = req.headers().get(AMZ_CHECKSUM_MODE)
+                    && checksum_mode.to_str().unwrap_or_default() == "ENABLED"
+                    && rs.is_none()
+                {
+                    let (checksums, is_multipart) = info
+                        .decrypt_checksums(opts.part_number.unwrap_or(0), req.headers())
+                        .map_err(ApiError::from)?;
+                    classify_response_checksums(checksums, is_multipart)
+                } else {
+                    ResponseChecksums::default()
+                };
+                // Extract standard HTTP headers from user_defined metadata
+                // Note: These headers are stored with lowercase keys by extract_metadata_from_mime
+                let cache_control = metadata_map.get("cache-control").cloned();
+                let content_disposition = metadata_map.get("content-disposition").cloned();
+                let content_language = metadata_map.get("content-language").cloned();
+                let website_redirect_location = metadata_map.get(AMZ_WEBSITE_REDIRECT_LOCATION).cloned();
+                let expires = info
+                    .expires
+                    .map(|expires| expires.format(RFC1123).map_err(S3Error::internal_error))
+                    .transpose()?;
 
-        let effective_ec_block_size = info.effective_ec_block_size();
-        let dto = gateway_dto::HeadObjectOutput {
-            content_length: Some(content_length),
-            content_type,
-            content_encoding: info.content_encoding.clone(),
-            cache_control,
-            content_disposition,
-            content_language,
-            accept_ranges: Some(ACCEPT_RANGES_BYTES.to_string()),
-            website_redirect_location,
-            expires: expires.map(Into::into),
-            last_modified,
-            metadata: filter_object_metadata(metadata_map).unwrap_or_default().into_iter().collect(),
-            version_id: s3_response_version_id(info.version_id),
-            server_side_encryption,
-            sse_customer_algorithm,
-            sse_customer_key_md5,
-            ssekms_key_id: sse_kms_key_id,
-            checksum_crc32,
-            checksum_crc32c,
-            checksum_sha1,
-            checksum_sha256,
-            checksum_crc64nvme,
-            checksum_type: checksum_type.map(gateway_dto::ChecksumType::custom),
-            storage_class: storage_class.map(gateway_dto::StorageClass::custom),
-            // x-amz-restore from object metadata
-            restore: None,
-            // x-amz-expiration from lifecycle prediction
-            expiration: expiration_header.map(Into::into),
-            // metadata: object_metadata,
-            ..Default::default()
-        };
-        let output = HeadObjectOutputFacts {
-            dto,
-            etag: response_etag.as_deref().map(ResponseEtag::from_stored),
-        };
+                let effective_ec_block_size = info.effective_ec_block_size();
+                let dto = gateway_dto::HeadObjectOutput {
+                    content_length: Some(content_length),
+                    content_type,
+                    content_encoding: info.content_encoding.clone(),
+                    cache_control,
+                    content_disposition,
+                    content_language,
+                    accept_ranges: Some(ACCEPT_RANGES_BYTES.to_string()),
+                    website_redirect_location,
+                    expires: expires.map(Into::into),
+                    last_modified,
+                    metadata: filter_object_metadata(metadata_map).unwrap_or_default().into_iter().collect(),
+                    version_id: s3_response_version_id(info.version_id),
+                    server_side_encryption,
+                    sse_customer_algorithm,
+                    sse_customer_key_md5,
+                    ssekms_key_id: sse_kms_key_id,
+                    checksum_crc32,
+                    checksum_crc32c,
+                    checksum_sha1,
+                    checksum_sha256,
+                    checksum_crc64nvme,
+                    checksum_type: checksum_type.map(gateway_dto::ChecksumType::custom),
+                    storage_class: storage_class.map(gateway_dto::StorageClass::custom),
+                    // x-amz-restore from object metadata
+                    restore: None,
+                    // x-amz-expiration from lifecycle prediction
+                    expiration: expiration_header.map(Into::into),
+                    // metadata: object_metadata,
+                    ..Default::default()
+                };
+                let output = HeadObjectOutputFacts {
+                    dto,
+                    etag: response_etag.as_deref().map(ResponseEtag::from_stored),
+                };
 
-        let has_version_id = version_id.is_some();
-        if let Some(event_info) = event_info {
-            helper = helper.object(event_info);
-        }
-        helper = helper.version_id(version_id.unwrap_or_default());
+                let has_version_id = version_id.is_some();
+                if let Some(event_info) = event_info {
+                    helper = helper.object(event_info);
+                }
+                helper = helper.version_id(version_id.unwrap_or_default());
 
-        // NOTE ON CORS:
-        // Bucket-level CORS headers are intentionally applied only for object retrieval
-        // operations (GET/HEAD) via `read_answer`. Other S3 operations that
-        // interact with objects (PUT/POST/DELETE/LIST, etc.) rely on the system-level
-        // CORS layer instead. In case both are applicable, this bucket-level CORS logic
-        // takes precedence for these read operations.
-        let mut response = read_answer(&bucket, req.method(), req.headers(), output).await;
+                // NOTE ON CORS:
+                // Bucket-level CORS headers are intentionally applied only for object retrieval
+                // operations (GET/HEAD) via `read_answer`. Other S3 operations that
+                // interact with objects (PUT/POST/DELETE/LIST, etc.) rely on the system-level
+                // CORS layer instead. In case both are applicable, this bucket-level CORS logic
+                // takes precedence for these read operations.
+                let mut response = read_answer(&bucket, req.method(), req.headers(), output).await;
 
-        // Emit additional-checksum headers (XXHash3/64/128, SHA-512) that s3s cannot
-        // carry on the typed HeadObjectOutput (#1257).
-        inject_additional_checksum_headers(&mut response.headers, &extra_checksum_headers);
-        if let Some(block_size) = effective_ec_block_size
-            && let Ok(value) = HeaderValue::from_str(&block_size.to_string())
-        {
-            response.headers.insert(EC_BLOCK_SIZE_RESPONSE_HEADER, value);
-        }
+                // Emit additional-checksum headers (XXHash3/64/128, SHA-512) that s3s cannot
+                // carry on the typed HeadObjectOutput (#1257).
+                inject_additional_checksum_headers(&mut response.headers, &extra_checksum_headers);
+                if let Some(block_size) = effective_ec_block_size
+                    && let Ok(value) = HeaderValue::from_str(&block_size.to_string())
+                {
+                    response.headers.insert(EC_BLOCK_SIZE_RESPONSE_HEADER, value);
+                }
 
-        if let Some(tag_count) = readable_object_tag_count(&req, &info.user_tags, has_version_id, replication_check).await? {
-            let header_name = http::HeaderName::from_static(AMZ_TAG_COUNT);
-            if let Ok(header_value) = tag_count.to_string().parse::<HeaderValue>() {
-                response.headers.insert(header_name, header_value);
-            } else {
-                warn!("Failed to parse x-amz-tagging-count header; skipping");
-            }
-            // MinIO `x-amz-tagging-directive: ACCESS`: a replication source
-            // compares the replica's tag set, which the count cannot express.
-            // Gated by the same authorization as the count above.
-            if tagging_directive_is_access(req.headers())
-                && let Ok(header_value) = HeaderValue::from_str(&info.user_tags)
-            {
-                response
-                    .headers
-                    .insert(http::HeaderName::from_static(rustfs_utils::http::AMZ_OBJECT_TAGGING_LOWER), header_value);
-            }
-        }
-        let retention_allowed = replication_check
-            || ([
-                AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER,
-                AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE,
-                AMZ_OBJECT_LOCK_MODE_LOWER,
-                AMZ_OBJECT_LOCK_MODE,
-            ]
-            .iter()
-            .any(|key| metadata_map.contains_key(*key))
-                && object_metadata_action_allowed(&req, S3Action::GetObjectRetentionAction).await?);
-        if let Some(retain_date) = metadata_map
-            .get(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER)
-            .or_else(|| metadata_map.get(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE))
-            && retention_allowed
-            && let Ok(header_name) = http::HeaderName::from_bytes(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER.as_bytes())
-            && let Ok(header_value) = HeaderValue::from_str(retain_date)
-        {
-            response.headers.insert(header_name, header_value);
-        }
-        if let Some(mode) = metadata_map
-            .get(AMZ_OBJECT_LOCK_MODE_LOWER)
-            .or_else(|| metadata_map.get(AMZ_OBJECT_LOCK_MODE))
-            && retention_allowed
-            && let Ok(header_name) = http::HeaderName::from_bytes(AMZ_OBJECT_LOCK_MODE_LOWER.as_bytes())
-            && let Ok(header_value) = HeaderValue::from_str(mode)
-        {
-            response.headers.insert(header_name, header_value);
-        }
-        if let Some(legal_hold) = metadata_map
-            .get(AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER)
-            .or_else(|| metadata_map.get(AMZ_OBJECT_LOCK_LEGAL_HOLD))
-            && (replication_check || object_metadata_action_allowed(&req, S3Action::GetObjectLegalHoldAction).await?)
-            && let Ok(header_name) = http::HeaderName::from_bytes(AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER.as_bytes())
-            && let Ok(header_value) = HeaderValue::from_str(legal_hold)
-        {
-            response.headers.insert(header_name, header_value);
-        }
+                if let Some(tag_count) =
+                    readable_object_tag_count(&req, &info.user_tags, has_version_id, replication_check).await?
+                {
+                    let header_name = http::HeaderName::from_static(AMZ_TAG_COUNT);
+                    if let Ok(header_value) = tag_count.to_string().parse::<HeaderValue>() {
+                        response.headers.insert(header_name, header_value);
+                    } else {
+                        warn!("Failed to parse x-amz-tagging-count header; skipping");
+                    }
+                    // MinIO `x-amz-tagging-directive: ACCESS`: a replication source
+                    // compares the replica's tag set, which the count cannot express.
+                    // Gated by the same authorization as the count above.
+                    if tagging_directive_is_access(req.headers())
+                        && let Ok(header_value) = HeaderValue::from_str(&info.user_tags)
+                    {
+                        response
+                            .headers
+                            .insert(http::HeaderName::from_static(rustfs_utils::http::AMZ_OBJECT_TAGGING_LOWER), header_value);
+                    }
+                }
+                let retention_allowed = replication_check
+                    || ([
+                        AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER,
+                        AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE,
+                        AMZ_OBJECT_LOCK_MODE_LOWER,
+                        AMZ_OBJECT_LOCK_MODE,
+                    ]
+                    .iter()
+                    .any(|key| metadata_map.contains_key(*key))
+                        && object_metadata_action_allowed(&req, S3Action::GetObjectRetentionAction).await?);
+                if let Some(retain_date) = metadata_map
+                    .get(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER)
+                    .or_else(|| metadata_map.get(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE))
+                    && retention_allowed
+                    && let Ok(header_name) = http::HeaderName::from_bytes(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER.as_bytes())
+                    && let Ok(header_value) = HeaderValue::from_str(retain_date)
+                {
+                    response.headers.insert(header_name, header_value);
+                }
+                if let Some(mode) = metadata_map
+                    .get(AMZ_OBJECT_LOCK_MODE_LOWER)
+                    .or_else(|| metadata_map.get(AMZ_OBJECT_LOCK_MODE))
+                    && retention_allowed
+                    && let Ok(header_name) = http::HeaderName::from_bytes(AMZ_OBJECT_LOCK_MODE_LOWER.as_bytes())
+                    && let Ok(header_value) = HeaderValue::from_str(mode)
+                {
+                    response.headers.insert(header_name, header_value);
+                }
+                if let Some(legal_hold) = metadata_map
+                    .get(AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER)
+                    .or_else(|| metadata_map.get(AMZ_OBJECT_LOCK_LEGAL_HOLD))
+                    && (replication_check || object_metadata_action_allowed(&req, S3Action::GetObjectLegalHoldAction).await?)
+                    && let Ok(header_name) = http::HeaderName::from_bytes(AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER.as_bytes())
+                    && let Ok(header_value) = HeaderValue::from_str(legal_hold)
+                {
+                    response.headers.insert(header_name, header_value);
+                }
 
-        if let Some(amz_restore) = metadata_map.get(AMZ_RESTORE) {
-            let Ok(restore_status) = parse_restore_obj_status(amz_restore) else {
-                return Err(err_meta("parse amz_restore failed."));
-            };
-            if let Ok(header_value) = HeaderValue::from_str(restore_status.to_string2().as_str()) {
-                response.headers.insert(AMZ_RESTORE, header_value);
-            }
-        }
-        if let Some(amz_restore_request_date) = metadata_map.get(AMZ_RESTORE_REQUEST_DATE)
-            && let Ok(header_name) = http::HeaderName::from_bytes(AMZ_RESTORE_REQUEST_DATE.as_bytes())
-        {
-            let Ok(amz_restore_request_date) = OffsetDateTime::parse(amz_restore_request_date, &Rfc3339) else {
-                return Err(err_meta("parse amz_restore_request_date failed."));
-            };
-            let Ok(amz_restore_request_date) = amz_restore_request_date.format(&RFC1123) else {
-                return Err(err_meta("format amz_restore_request_date failed."));
-            };
-            if let Ok(header_value) = HeaderValue::from_str(&amz_restore_request_date) {
-                response.headers.insert(header_name, header_value);
-            }
-        }
-        if let Some(amz_restore_expiry_days) = metadata_map.get(AMZ_RESTORE_EXPIRY_DAYS)
-            && let Ok(header_name) = http::HeaderName::from_bytes(AMZ_RESTORE_EXPIRY_DAYS.as_bytes())
-            && let Ok(header_value) = HeaderValue::from_str(amz_restore_expiry_days)
-        {
-            response.headers.insert(header_name, header_value);
-        }
-        if info.replication_status != ReplicationStatusType::Empty
-            && let Ok(header_name) = http::HeaderName::from_bytes(AMZ_BUCKET_REPLICATION_STATUS.as_bytes())
-            && let Ok(header_value) = HeaderValue::from_str(info.replication_status.as_str())
-        {
-            response.headers.insert(header_name, header_value);
-        }
+                if let Some(amz_restore) = metadata_map.get(AMZ_RESTORE) {
+                    let Ok(restore_status) = parse_restore_obj_status(amz_restore) else {
+                        return Err(err_meta("parse amz_restore failed."));
+                    };
+                    if let Ok(header_value) = HeaderValue::from_str(restore_status.to_string2().as_str()) {
+                        response.headers.insert(AMZ_RESTORE, header_value);
+                    }
+                }
+                if let Some(amz_restore_request_date) = metadata_map.get(AMZ_RESTORE_REQUEST_DATE)
+                    && let Ok(header_name) = http::HeaderName::from_bytes(AMZ_RESTORE_REQUEST_DATE.as_bytes())
+                {
+                    let Ok(amz_restore_request_date) = OffsetDateTime::parse(amz_restore_request_date, &Rfc3339) else {
+                        return Err(err_meta("parse amz_restore_request_date failed."));
+                    };
+                    let Ok(amz_restore_request_date) = amz_restore_request_date.format(&RFC1123) else {
+                        return Err(err_meta("format amz_restore_request_date failed."));
+                    };
+                    if let Ok(header_value) = HeaderValue::from_str(&amz_restore_request_date) {
+                        response.headers.insert(header_name, header_value);
+                    }
+                }
+                if let Some(amz_restore_expiry_days) = metadata_map.get(AMZ_RESTORE_EXPIRY_DAYS)
+                    && let Ok(header_name) = http::HeaderName::from_bytes(AMZ_RESTORE_EXPIRY_DAYS.as_bytes())
+                    && let Ok(header_value) = HeaderValue::from_str(amz_restore_expiry_days)
+                {
+                    response.headers.insert(header_name, header_value);
+                }
+                if info.replication_status != ReplicationStatusType::Empty
+                    && let Ok(header_name) = http::HeaderName::from_bytes(AMZ_BUCKET_REPLICATION_STATUS.as_bytes())
+                    && let Ok(header_value) = HeaderValue::from_str(info.replication_status.as_str())
+                {
+                    response.headers.insert(header_name, header_value);
+                }
 
-        let result = Ok(response);
-        complete_read(helper, &result);
+                let result = Ok(response);
+                complete_read(helper, &result);
 
-        result
+                result
+            },
+            tracing::debug_span!("execute_head_object_fields"),
+        )
+        .boxed()
     }
 }
 

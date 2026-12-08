@@ -19,6 +19,7 @@ use crate::app::object::ManagedMaintenanceIdentityRef;
 use crate::error::ApiError;
 use crate::runtime_sources::AppContext;
 use crate::table_catalog::VECTOR_MAINTENANCE_SYSTEM_GENERATION;
+use futures::FutureExt as _;
 use rustfs_config::S3VECTORS_MAINTENANCE_SYSTEM_ACCOUNT as SYSTEM_MAINTENANCE_ACCOUNT;
 use rustfs_credentials::Credentials;
 use rustfs_iam::store::UserType;
@@ -614,12 +615,14 @@ impl crate::table_catalog::VectorMaintenanceExecutor<super::Backend> for Mainten
         use crate::table_catalog::VectorMaintenanceKind;
         match work.snapshot().job().kind() {
             VectorMaintenanceKind::AnnBuild | VectorMaintenanceKind::Compaction => {
-                self.execute_lance(catalog, work, control).await
+                self.execute_lance(catalog, work, control).boxed().await
             }
-            VectorMaintenanceKind::CreateRecovery => self.execute_create_recovery(catalog, work, control).await,
-            VectorMaintenanceKind::CommitRecovery => self.execute_commit_recovery(catalog, work, control).await,
-            VectorMaintenanceKind::DeleteRecovery => self.execute_delete_recovery(catalog, work, control).await,
-            VectorMaintenanceKind::HistoryGc | VectorMaintenanceKind::OrphanGc => self.execute_gc(catalog, work, control).await,
+            VectorMaintenanceKind::CreateRecovery => self.execute_create_recovery(catalog, work, control).boxed().await,
+            VectorMaintenanceKind::CommitRecovery => self.execute_commit_recovery(catalog, work, control).boxed().await,
+            VectorMaintenanceKind::DeleteRecovery => self.execute_delete_recovery(catalog, work, control).boxed().await,
+            VectorMaintenanceKind::HistoryGc | VectorMaintenanceKind::OrphanGc => {
+                self.execute_gc(catalog, work, control).boxed().await
+            }
         }
     }
 

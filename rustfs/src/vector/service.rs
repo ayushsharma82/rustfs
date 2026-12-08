@@ -7,6 +7,7 @@ use std::{
     time::Duration,
 };
 
+use futures::FutureExt as _;
 use rand::{TryRng as _, rngs::SysRng};
 use serde_json::Value;
 use uuid::Uuid;
@@ -220,57 +221,63 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
     }
 
     pub(crate) async fn execute(&self, context: &dyn VectorRequestAccess) -> Result<VectorExecution<B>, VectorServiceError> {
-        let response = match context.request() {
-            Request::CreateIndex(input) => Response::CreateIndex(self.create_index(context, input).await?),
-            Request::DeleteIndex(_) => {
-                self.delete_index(context).await?;
-                Response::DeleteIndex(dto::DeleteIndexOutput {})
-            }
-            Request::GetIndex(_) => Response::GetIndex(self.get_index(context).await?),
-            Request::PutVectors(input) => {
-                self.put_vectors(context, input).await?;
-                Response::PutVectors(dto::PutVectorsOutput {})
-            }
-            Request::DeleteVectors(input) => {
-                self.delete_vectors(context, &input.keys).await?;
-                Response::DeleteVectors(dto::DeleteVectorsOutput {})
-            }
-            Request::GetVectors(input) => Response::GetVectors(self.get_vectors(context, input).await?),
-            Request::ListVectors(input) => Response::ListVectors(self.list_vectors(context, input).await?),
-            Request::QueryVectors(input) => return Ok(VectorExecution::QueryVectors(self.query_vectors(context, input).await?)),
-            Request::ListTagsForResource(_) => {
-                let (guard, entry) = self.begin_index(context, None).await?;
-                guard.check_held()?;
-                Response::ListTagsForResource(dto::ListTagsForResourceOutput {
-                    tags: entry.definition().tags.clone(),
-                })
-            }
-            Request::TagResource(input) => {
-                self.update_index_tags(context, crate::table_catalog::VectorTagUpdate::Set(input.tags.clone()))
-                    .await?;
-                Response::TagResource(dto::TagResourceOutput {})
-            }
-            Request::UntagResource(input) => {
-                self.update_index_tags(
-                    context,
-                    crate::table_catalog::VectorTagUpdate::Remove(input.tag_keys.iter().cloned().collect()),
-                )
-                .await?;
-                Response::UntagResource(dto::UntagResourceOutput {})
-            }
-            Request::UpdateIndexMode(input) => {
-                if input.index_mode != dto::IndexMode::Enhanced {
-                    return Err(ProtocolError::validation("indexMode", "only ENHANCED is supported").into());
+        async move {
+            let response = match context.request() {
+                Request::CreateIndex(input) => Response::CreateIndex(self.create_index(context, input).boxed().await?),
+                Request::DeleteIndex(_) => {
+                    self.delete_index(context).await?;
+                    Response::DeleteIndex(dto::DeleteIndexOutput {})
                 }
-                let (guard, entry) = self.begin_index(context, None).await?;
-                // Decoding the current descriptor proves this is a supported Index.
-                index_from_catalog::<B>(&entry)?;
-                guard.check_held()?;
-                Response::UpdateIndexMode(dto::UpdateIndexModeOutput {})
-            }
-            request => return Err(VectorServiceError::OperationUnavailable(request.operation())),
-        };
-        Ok(VectorExecution::Complete(response))
+                Request::GetIndex(_) => Response::GetIndex(self.get_index(context).await?),
+                Request::PutVectors(input) => {
+                    self.put_vectors(context, input).boxed().await?;
+                    Response::PutVectors(dto::PutVectorsOutput {})
+                }
+                Request::DeleteVectors(input) => {
+                    self.delete_vectors(context, &input.keys).boxed().await?;
+                    Response::DeleteVectors(dto::DeleteVectorsOutput {})
+                }
+                Request::GetVectors(input) => Response::GetVectors(self.get_vectors(context, input).boxed().await?),
+                Request::ListVectors(input) => Response::ListVectors(self.list_vectors(context, input).boxed().await?),
+                Request::QueryVectors(input) => {
+                    return Ok(VectorExecution::QueryVectors(self.query_vectors(context, input).boxed().await?));
+                }
+                Request::ListTagsForResource(_) => {
+                    let (guard, entry) = self.begin_index(context, None).await?;
+                    guard.check_held()?;
+                    Response::ListTagsForResource(dto::ListTagsForResourceOutput {
+                        tags: entry.definition().tags.clone(),
+                    })
+                }
+                Request::TagResource(input) => {
+                    self.update_index_tags(context, crate::table_catalog::VectorTagUpdate::Set(input.tags.clone()))
+                        .await?;
+                    Response::TagResource(dto::TagResourceOutput {})
+                }
+                Request::UntagResource(input) => {
+                    self.update_index_tags(
+                        context,
+                        crate::table_catalog::VectorTagUpdate::Remove(input.tag_keys.iter().cloned().collect()),
+                    )
+                    .await?;
+                    Response::UntagResource(dto::UntagResourceOutput {})
+                }
+                Request::UpdateIndexMode(input) => {
+                    if input.index_mode != dto::IndexMode::Enhanced {
+                        return Err(ProtocolError::validation("indexMode", "only ENHANCED is supported").into());
+                    }
+                    let (guard, entry) = self.begin_index(context, None).await?;
+                    // Decoding the current descriptor proves this is a supported Index.
+                    index_from_catalog::<B>(&entry)?;
+                    guard.check_held()?;
+                    Response::UpdateIndexMode(dto::UpdateIndexModeOutput {})
+                }
+                request => return Err(VectorServiceError::OperationUnavailable(request.operation())),
+            };
+            Ok(VectorExecution::Complete(response))
+        }
+        .boxed()
+        .await
     }
 
     async fn begin_index(

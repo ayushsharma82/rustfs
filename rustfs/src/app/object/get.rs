@@ -4828,7 +4828,7 @@ impl DefaultObjectUsecase {
         envelope: RequestEnvelope,
         input: GetObjectFields,
     ) -> S3Result<Answered<GetObjectOutputFacts>> {
-        (Box::pin(self.execute_get_object_inner(envelope, input)) as futures::future::BoxFuture<'_, _>).await
+        self.execute_get_object_inner(envelope, input).boxed().await
     }
 
     fn complete_get_object_error<T>(helper: OperationHelper, err: S3Error) -> S3Result<Answered<T>> {

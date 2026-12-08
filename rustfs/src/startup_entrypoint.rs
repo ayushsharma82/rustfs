@@ -31,6 +31,7 @@ use crate::{
     storage_api::server::http::ServerContextSlot,
     storage_api::startup::storage::bootstrap_instance_ctx,
 };
+use futures::FutureExt as _;
 use std::io::{Error, Read as _, Result, Write as _};
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -227,28 +228,31 @@ async fn async_main(#[cfg(feature = "internode-transport")] build: Option<BuildP
                 &opts.state_dir,
                 opts.token_file.as_deref(),
             )
+            .boxed()
             .await
             .map_err(Error::other)?;
             println!("device={} cluster={}", registered.device_uid, registered.cluster_name);
             return Ok(());
         }
-        CommandResult::ConnectLicense(command) => return execute_connect_license(command).await,
-        CommandResult::ConnectRelay(options) => return execute_connect_relay(*options).await,
-        CommandResult::ConnectReportUpload(options) => return execute_connect_report_upload(options).await,
-        CommandResult::ConnectEnvironmentInventory(options) => return execute_connect_environment_inventory(options).await,
-        CommandResult::ConnectClientPerformance(options) => return execute_connect_client_performance(*options).await,
-        CommandResult::ConnectDrivePerformance(options) => return execute_connect_drive_performance(options).await,
-        CommandResult::ConnectNetworkPerformance(options) => return execute_connect_network_performance(options).await,
-        CommandResult::ConnectObjectPerformance(options) => return execute_connect_object_performance(options).await,
-        CommandResult::ConnectSiteReplicationPerformance(options) => {
-            return execute_connect_site_replication_performance(*options).await;
+        CommandResult::ConnectLicense(command) => return execute_connect_license(command).boxed().await,
+        CommandResult::ConnectRelay(options) => return execute_connect_relay(*options).boxed().await,
+        CommandResult::ConnectReportUpload(options) => return execute_connect_report_upload(options).boxed().await,
+        CommandResult::ConnectEnvironmentInventory(options) => {
+            return execute_connect_environment_inventory(options).boxed().await;
         }
-        CommandResult::ConnectProfile(options) => return execute_connect_profile(options).await,
-        CommandResult::ConnectHealth(options) => return execute_connect_health(options).await,
-        CommandResult::ConnectLogs(options) => return execute_connect_logs(options).await,
-        CommandResult::ConnectTelemetry(command) => return execute_connect_telemetry(command).await,
-        CommandResult::ConnectTop(command) => return execute_connect_top(command).await,
-        CommandResult::ConnectInspect(options) => return execute_connect_inspect(options).await,
+        CommandResult::ConnectClientPerformance(options) => return execute_connect_client_performance(*options).boxed().await,
+        CommandResult::ConnectDrivePerformance(options) => return execute_connect_drive_performance(options).boxed().await,
+        CommandResult::ConnectNetworkPerformance(options) => return execute_connect_network_performance(options).boxed().await,
+        CommandResult::ConnectObjectPerformance(options) => return execute_connect_object_performance(options).boxed().await,
+        CommandResult::ConnectSiteReplicationPerformance(options) => {
+            return execute_connect_site_replication_performance(*options).boxed().await;
+        }
+        CommandResult::ConnectProfile(options) => return execute_connect_profile(options).boxed().await,
+        CommandResult::ConnectHealth(options) => return execute_connect_health(options).boxed().await,
+        CommandResult::ConnectLogs(options) => return execute_connect_logs(options).boxed().await,
+        CommandResult::ConnectTelemetry(command) => return execute_connect_telemetry(command).boxed().await,
+        CommandResult::ConnectTop(command) => return execute_connect_top(command).boxed().await,
+        CommandResult::ConnectInspect(options) => return execute_connect_inspect(options).boxed().await,
         CommandResult::Server(config) => config,
     };
 
@@ -267,6 +271,7 @@ async fn async_main(#[cfg(feature = "internode-transport")] build: Option<BuildP
         #[cfg(feature = "internode-transport")]
         build,
     )
+    .boxed()
     .await
     {
         Ok(_) => Ok(()),
@@ -2067,6 +2072,7 @@ async fn run(config: Config, #[cfg(feature = "internode-transport")] build: Opti
         #[cfg(feature = "internode-transport")]
         &mut peer_control,
     )
+    .boxed()
     .await;
     #[cfg(feature = "internode-transport")]
     if let Some(control) = peer_control {

@@ -51,6 +51,7 @@ use crate::site_replication::identity::{
 use crate::storage::storage_api::{lock_bucket_targets_metadata, with_config_object_write_lock};
 use crate::storage_api::site_replication::{format_lifecycle_date, parse_lifecycle_date};
 use base64_simd::URL_SAFE_NO_PAD;
+use futures::{FutureExt as _, future::BoxFuture};
 use http::Uri;
 use http_body_util::BodyExt;
 use hyper::{Method, StatusCode};
@@ -271,14 +272,17 @@ impl SiteReplicationLifecycleGuard {
     /// costs up to [`SITE_REPLICATION_PEER_REQUEST_TIMEOUT`]) must not hang
     /// every other lifecycle operation indefinitely, so waiters get a
     /// retryable 503 after [`SITE_REPLICATION_LIFECYCLE_LOCK_TIMEOUT`].
-    async fn acquire() -> S3Result<Self> {
-        match tokio::time::timeout(SITE_REPLICATION_LIFECYCLE_LOCK_TIMEOUT, SITE_REPLICATION_LIFECYCLE_LOCK.lock()).await {
-            Ok(guard) => Ok(Self { _guard: guard }),
-            Err(_) => Err(S3Error::with_message(
-                S3ErrorCode::ServiceUnavailable,
-                "another site replication lifecycle operation is in progress; retry later".to_string(),
-            )),
+    fn acquire() -> BoxFuture<'static, S3Result<Self>> {
+        async move {
+            match tokio::time::timeout(SITE_REPLICATION_LIFECYCLE_LOCK_TIMEOUT, SITE_REPLICATION_LIFECYCLE_LOCK.lock()).await {
+                Ok(guard) => Ok(Self { _guard: guard }),
+                Err(_) => Err(S3Error::with_message(
+                    S3ErrorCode::ServiceUnavailable,
+                    "another site replication lifecycle operation is in progress; retry later".to_string(),
+                )),
+            }
         }
+        .boxed()
     }
 
     /// Non-blocking variant for background work that must never interleave with an
@@ -589,11 +593,11 @@ pub fn register_site_replication_route(r: &mut S3Router<AdminOperation>) -> std:
     Ok(())
 }
 
-async fn validate_site_replication_admin_request(
-    req: &AdminRequest,
+fn validate_site_replication_admin_request<'a>(
+    req: &'a AdminRequest,
     action: AdminAction,
-) -> S3Result<rustfs_credentials::Credentials> {
-    authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)]).await
+) -> BoxFuture<'a, S3Result<rustfs_credentials::Credentials>> {
+    authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)])
 }
 
 pub(crate) fn reject_site_replicator_on_public_admin(cred: &rustfs_credentials::Credentials) -> S3Result<()> {
@@ -746,12 +750,15 @@ fn write_go_gob_uint(out: &mut Vec<u8>, value: u64) {
     out.extend_from_slice(used);
 }
 
-async fn read_plain_admin_body(mut input: Body) -> S3Result<Vec<u8>> {
-    let body = input
-        .store_all_limited(MAX_ADMIN_REQUEST_BODY_SIZE)
-        .await
-        .map_err(|e| s3_error!(InvalidRequest, "failed to read request body: {}", e))?;
-    Ok(body.to_vec())
+fn read_plain_admin_body(mut input: Body) -> BoxFuture<'static, S3Result<Vec<u8>>> {
+    async move {
+        let body = input
+            .store_all_limited(MAX_ADMIN_REQUEST_BODY_SIZE)
+            .await
+            .map_err(|e| s3_error!(InvalidRequest, "failed to read request body: {}", e))?;
+        Ok(body.to_vec())
+    }
+    .boxed()
 }
 
 async fn read_site_replication_json<T: DeserializeOwned>(
@@ -763,13 +770,20 @@ async fn read_site_replication_json<T: DeserializeOwned>(
     parse_site_replication_json(&body)
 }
 
-async fn read_site_replication_body(mut req: AdminRequest, secret_key: &str, compat_encrypted: bool) -> S3Result<Vec<u8>> {
-    let body = if compat_encrypted {
-        read_compatible_admin_body(req.take_body(), MAX_ADMIN_REQUEST_BODY_SIZE, req.uri().path(), secret_key).await?
-    } else {
-        read_plain_admin_body(req.take_body()).await?
-    };
-    Ok(body)
+fn read_site_replication_body<'a>(
+    mut req: AdminRequest,
+    secret_key: &'a str,
+    compat_encrypted: bool,
+) -> BoxFuture<'a, S3Result<Vec<u8>>> {
+    async move {
+        let body = if compat_encrypted {
+            read_compatible_admin_body(req.take_body(), MAX_ADMIN_REQUEST_BODY_SIZE, req.uri().path(), secret_key).await?
+        } else {
+            read_plain_admin_body(req.take_body()).await?
+        };
+        Ok(body)
+    }
+    .boxed()
 }
 
 fn parse_site_replication_json<T: DeserializeOwned>(body: &[u8]) -> S3Result<T> {
@@ -1203,21 +1217,24 @@ async fn remote_add_preflight_info(site: &PeerSite) -> S3Result<SiteReplicationA
 /// Probes run concurrently (matching the other peer fan-outs in this file):
 /// k unreachable sites cost roughly one peer request timeout, not k of them.
 /// Results (and the first error, if any) are reported in request order.
-async fn add_preflight_infos(
-    sites: &[PeerSite],
-    current_state: &SiteReplicationState,
-    local_peer: &PeerInfo,
-) -> S3Result<Vec<SiteReplicationAddPreflightInfo>> {
-    futures::future::join_all(sites.iter().map(|site| async move {
-        if same_identity_endpoint(&site.endpoint, &local_peer.endpoint) {
-            local_add_preflight_info(current_state, local_peer, site).await
-        } else {
-            remote_add_preflight_info(site).await
-        }
-    }))
-    .await
-    .into_iter()
-    .collect()
+fn add_preflight_infos<'a>(
+    sites: &'a [PeerSite],
+    current_state: &'a SiteReplicationState,
+    local_peer: &'a PeerInfo,
+) -> BoxFuture<'a, S3Result<Vec<SiteReplicationAddPreflightInfo>>> {
+    async move {
+        futures::future::join_all(sites.iter().map(|site| async move {
+            if same_identity_endpoint(&site.endpoint, &local_peer.endpoint) {
+                local_add_preflight_info(current_state, local_peer, site).await
+            } else {
+                remote_add_preflight_info(site).await
+            }
+        }))
+        .await
+        .into_iter()
+        .collect()
+    }
+    .boxed()
 }
 
 /// The first field at which a peer's reported IDP settings diverge from the
@@ -1578,74 +1595,83 @@ fn reconcile_peer_with_actual_identity(mut state: SiteReplicationState, actual_p
     state
 }
 
-async fn set_site_replicator_service_account_secret(parent_user: &str, secret_key: String) -> S3Result<String> {
-    let Some(iam_sys) = current_iam_handle() else {
-        return Err(s3_error!(InvalidRequest, "iam not init"));
-    };
+fn set_site_replicator_service_account_secret<'a>(parent_user: &'a str, secret_key: String) -> BoxFuture<'a, S3Result<String>> {
+    async move {
+        let Some(iam_sys) = current_iam_handle() else {
+            return Err(s3_error!(InvalidRequest, "iam not init"));
+        };
 
-    let access_key = SITE_REPLICATOR_SERVICE_ACCOUNT.to_string();
+        let access_key = SITE_REPLICATOR_SERVICE_ACCOUNT.to_string();
 
-    if iam_sys.get_service_account(&access_key).await.is_ok() {
-        iam_sys
-            .update_service_account(
-                &access_key,
-                UpdateServiceAccountOpts {
-                    session_policy: Some(site_replicator_service_account_policy()?),
-                    secret_key: Some(secret_key.clone()),
-                    name: None,
-                    description: None,
-                    expiration: None,
-                    status: None,
-                    parent_user: None,
-                    allow_site_replicator_account: true,
-                },
-            )
-            .await
-            .map_err(ApiError::from)?;
-    } else {
-        iam_sys
-            .new_service_account(
-                parent_user,
-                None,
-                NewServiceAccountOpts {
-                    session_policy: Some(site_replicator_service_account_policy()?),
-                    access_key: access_key.clone(),
-                    secret_key: secret_key.clone(),
-                    name: None,
-                    description: None,
-                    expiration: None,
-                    allow_site_replicator_account: true,
-                    claims: None,
-                    status: None,
-                },
-            )
-            .await
-            .map_err(ApiError::from)?;
+        if iam_sys.get_service_account(&access_key).await.is_ok() {
+            iam_sys
+                .update_service_account(
+                    &access_key,
+                    UpdateServiceAccountOpts {
+                        session_policy: Some(site_replicator_service_account_policy()?),
+                        secret_key: Some(secret_key.clone()),
+                        name: None,
+                        description: None,
+                        expiration: None,
+                        status: None,
+                        parent_user: None,
+                        allow_site_replicator_account: true,
+                    },
+                )
+                .await
+                .map_err(ApiError::from)?;
+        } else {
+            iam_sys
+                .new_service_account(
+                    parent_user,
+                    None,
+                    NewServiceAccountOpts {
+                        session_policy: Some(site_replicator_service_account_policy()?),
+                        access_key: access_key.clone(),
+                        secret_key: secret_key.clone(),
+                        name: None,
+                        description: None,
+                        expiration: None,
+                        allow_site_replicator_account: true,
+                        claims: None,
+                        status: None,
+                    },
+                )
+                .await
+                .map_err(ApiError::from)?;
+        }
+
+        Ok(access_key)
     }
-
-    Ok(access_key)
+    .boxed()
 }
 
-async fn ensure_site_replicator_service_account(parent_user: &str, rotate_secret: bool) -> S3Result<(String, String)> {
-    let Some(iam_sys) = current_iam_handle() else {
-        return Err(s3_error!(InvalidRequest, "iam not init"));
-    };
+fn ensure_site_replicator_service_account<'a>(
+    parent_user: &'a str,
+    rotate_secret: bool,
+) -> BoxFuture<'a, S3Result<(String, String)>> {
+    async move {
+        let Some(iam_sys) = current_iam_handle() else {
+            return Err(s3_error!(InvalidRequest, "iam not init"));
+        };
 
-    let access_key = SITE_REPLICATOR_SERVICE_ACCOUNT.to_string();
-    let existing_secret = iam_sys.get_site_replicator_service_account_secret(&access_key).await.ok();
-    let secret_key = if rotate_secret {
-        rustfs_credentials::gen_secret_key(40)
-            .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("generate secret key failed: {e}")))?
-    } else if let Some(secret_key) = existing_secret {
-        secret_key
-    } else {
-        rustfs_credentials::gen_secret_key(40)
-            .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("generate secret key failed: {e}")))?
-    };
+        let access_key = SITE_REPLICATOR_SERVICE_ACCOUNT.to_string();
+        let existing_secret = iam_sys.get_site_replicator_service_account_secret(&access_key).await.ok();
+        let secret_key = if rotate_secret {
+            rustfs_credentials::gen_secret_key(40)
+                .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("generate secret key failed: {e}")))?
+        } else if let Some(secret_key) = existing_secret {
+            secret_key
+        } else {
+            rustfs_credentials::gen_secret_key(40)
+                .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("generate secret key failed: {e}")))?
+        };
 
-    set_site_replicator_service_account_secret(parent_user, secret_key.clone()).await?;
+        set_site_replicator_service_account_secret(parent_user, secret_key.clone()).await?;
 
-    Ok((access_key, secret_key))
+        Ok((access_key, secret_key))
+    }
+    .boxed()
 }
 
 /// Whether a bucket target is one this site's own peer topology produced.
@@ -1747,44 +1773,90 @@ fn is_missing_service_account_error(err: &rustfs_iam::error::Error) -> bool {
 /// the previous root secret fail to decrypt and surface as "no such account", which silently
 /// disables every control-plane push while `replicate info` still reports the site enabled.
 /// Both used to require deleting and recreating the account by hand.
-async fn reconcile_site_replicator_service_account() -> S3Result<()> {
-    // Read-only against the state: `load_site_replication_state` takes the
-    // object read lock on its own, and everything after it is IAM work.
-    let state = load_site_replication_state().await?;
-    if !state.enabled() || state.service_account_access_key != SITE_REPLICATOR_SERVICE_ACCOUNT {
-        return Ok(());
-    }
+fn reconcile_site_replicator_service_account() -> BoxFuture<'static, S3Result<()>> {
+    Box::pin(async move {
+        // Read-only against the state: `load_site_replication_state` takes the
+        // object read lock on its own, and everything after it is IAM work.
+        let state = load_site_replication_state().await?;
+        if !state.enabled() || state.service_account_access_key != SITE_REPLICATOR_SERVICE_ACCOUNT {
+            return Ok(());
+        }
 
-    let Some(iam_sys) = current_iam_handle() else {
-        return Err(s3_error!(InvalidRequest, "iam not init"));
-    };
+        let Some(iam_sys) = current_iam_handle() else {
+            return Err(s3_error!(InvalidRequest, "iam not init"));
+        };
 
-    let parent_user = state.service_account_parent.clone();
-    if parent_user.is_empty() {
-        warn!(
-            event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-            component = LOG_COMPONENT_ADMIN,
-            subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-            result = "service_account_parent_unknown",
-            "admin site replication state"
-        );
-        return Ok(());
-    }
+        let parent_user = state.service_account_parent.clone();
+        if parent_user.is_empty() {
+            warn!(
+                event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                component = LOG_COMPONENT_ADMIN,
+                subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                result = "service_account_parent_unknown",
+                "admin site replication state"
+            );
+            return Ok(());
+        }
 
-    let access_key = SITE_REPLICATOR_SERVICE_ACCOUNT;
-    let session_policy = site_replicator_service_account_policy()?;
-    let reason = match iam_sys.get_site_replicator_service_account_secret(access_key).await {
-        Ok(_) => {
-            // Never rebuild on an unread parent: `unwrap_or_default` here would compare an
-            // empty string against a real parent and repair a healthy account on every boot.
-            let Ok((credentials, stored_policy)) = iam_sys.get_service_account(access_key).await else {
-                return Ok(());
-            };
-            if credentials.parent_user == parent_user {
-                if site_replicator_policy_is_current(stored_policy.as_ref()).await {
+        let access_key = SITE_REPLICATOR_SERVICE_ACCOUNT;
+        let session_policy = site_replicator_service_account_policy()?;
+        let reason = match iam_sys.get_site_replicator_service_account_secret(access_key).await {
+            Ok(_) => {
+                // Never rebuild on an unread parent: `unwrap_or_default` here would compare an
+                // empty string against a real parent and repair a healthy account on every boot.
+                let Ok((credentials, stored_policy)) = iam_sys.get_service_account(access_key).await else {
+                    return Ok(());
+                };
+                if credentials.parent_user == parent_user {
+                    if site_replicator_policy_is_current(stored_policy.as_ref()).await {
+                        return Ok(());
+                    }
+
+                    iam_sys
+                        .update_service_account(
+                            access_key,
+                            UpdateServiceAccountOpts {
+                                session_policy: Some(session_policy),
+                                secret_key: None,
+                                name: None,
+                                description: None,
+                                expiration: None,
+                                status: None,
+                                parent_user: None,
+                                allow_site_replicator_account: true,
+                            },
+                        )
+                        .await
+                        .map_err(ApiError::from)?;
+                    warn!(
+                        event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                        component = LOG_COMPONENT_ADMIN,
+                        subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                        result = "service_account_repaired",
+                        reason = "outdated_policy",
+                        parent = %parent_user,
+                        "admin site replication state"
+                    );
                     return Ok(());
                 }
 
+                if !site_replicator_parent_is_usable(&parent_user).await {
+                    warn!(
+                        event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                        component = LOG_COMPONENT_ADMIN,
+                        subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                        result = "service_account_parent_missing",
+                        reason = "stale_parent",
+                        parent = %parent_user,
+                        "admin site replication state"
+                    );
+                    return Ok(());
+                }
+
+                // The record is intact and may be authenticating replication traffic right now,
+                // so rebind it in place. Deleting first would open a window — however brief —
+                // where a crash or a storage error leaves the site with no replication account
+                // at all, which is worse than the stale binding being repaired.
                 iam_sys
                     .update_service_account(
                         access_key,
@@ -1795,123 +1867,79 @@ async fn reconcile_site_replicator_service_account() -> S3Result<()> {
                             description: None,
                             expiration: None,
                             status: None,
-                            parent_user: None,
+                            parent_user: Some(parent_user.clone()),
                             allow_site_replicator_account: true,
                         },
                     )
                     .await
                     .map_err(ApiError::from)?;
-                warn!(
-                    event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-                    component = LOG_COMPONENT_ADMIN,
-                    subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-                    result = "service_account_repaired",
-                    reason = "outdated_policy",
-                    parent = %parent_user,
-                    "admin site replication state"
-                );
-                return Ok(());
+                "stale_parent"
             }
+            // Only a genuinely absent or unreadable account may be reseeded from a bucket
+            // target. A transient store error must not trigger a rewrite of a live account.
+            Err(err) if is_missing_service_account_error(&err) => {
+                let Some(secret) = site_replicator_secret_from_bucket_targets(access_key, &state).await else {
+                    warn!(
+                        event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                        component = LOG_COMPONENT_ADMIN,
+                        subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                        result = "service_account_unrecoverable",
+                        error = ?err,
+                        "admin site replication state"
+                    );
+                    return Ok(());
+                };
 
-            if !site_replicator_parent_is_usable(&parent_user).await {
-                warn!(
-                    event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-                    component = LOG_COMPONENT_ADMIN,
-                    subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-                    result = "service_account_parent_missing",
-                    reason = "stale_parent",
-                    parent = %parent_user,
-                    "admin site replication state"
-                );
-                return Ok(());
+                if !site_replicator_parent_is_usable(&parent_user).await {
+                    warn!(
+                        event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                        component = LOG_COMPONENT_ADMIN,
+                        subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                        result = "service_account_parent_missing",
+                        reason = "account_unreadable",
+                        parent = %parent_user,
+                        "admin site replication state"
+                    );
+                    return Ok(());
+                }
+
+                // Nothing readable to preserve, so creation is the whole repair — there is no
+                // delete to leave a gap behind.
+                iam_sys
+                    .new_service_account(
+                        &parent_user,
+                        None,
+                        NewServiceAccountOpts {
+                            session_policy: Some(session_policy),
+                            access_key: access_key.to_string(),
+                            secret_key: secret,
+                            name: None,
+                            description: None,
+                            expiration: None,
+                            allow_site_replicator_account: true,
+                            claims: None,
+                            status: None,
+                        },
+                    )
+                    .await
+                    .map_err(ApiError::from)?;
+                "account_unreadable"
             }
+            Err(err) => return Err(ApiError::from(err).into()),
+        };
 
-            // The record is intact and may be authenticating replication traffic right now,
-            // so rebind it in place. Deleting first would open a window — however brief —
-            // where a crash or a storage error leaves the site with no replication account
-            // at all, which is worse than the stale binding being repaired.
-            iam_sys
-                .update_service_account(
-                    access_key,
-                    UpdateServiceAccountOpts {
-                        session_policy: Some(session_policy),
-                        secret_key: None,
-                        name: None,
-                        description: None,
-                        expiration: None,
-                        status: None,
-                        parent_user: Some(parent_user.clone()),
-                        allow_site_replicator_account: true,
-                    },
-                )
-                .await
-                .map_err(ApiError::from)?;
-            "stale_parent"
-        }
-        // Only a genuinely absent or unreadable account may be reseeded from a bucket
-        // target. A transient store error must not trigger a rewrite of a live account.
-        Err(err) if is_missing_service_account_error(&err) => {
-            let Some(secret) = site_replicator_secret_from_bucket_targets(access_key, &state).await else {
-                warn!(
-                    event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-                    component = LOG_COMPONENT_ADMIN,
-                    subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-                    result = "service_account_unrecoverable",
-                    error = ?err,
-                    "admin site replication state"
-                );
-                return Ok(());
-            };
+        warn!(
+            event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+            component = LOG_COMPONENT_ADMIN,
+            subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+            result = "service_account_repaired",
+            reason,
+            parent = %parent_user,
+            "admin site replication state"
+        );
 
-            if !site_replicator_parent_is_usable(&parent_user).await {
-                warn!(
-                    event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-                    component = LOG_COMPONENT_ADMIN,
-                    subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-                    result = "service_account_parent_missing",
-                    reason = "account_unreadable",
-                    parent = %parent_user,
-                    "admin site replication state"
-                );
-                return Ok(());
-            }
-
-            // Nothing readable to preserve, so creation is the whole repair — there is no
-            // delete to leave a gap behind.
-            iam_sys
-                .new_service_account(
-                    &parent_user,
-                    None,
-                    NewServiceAccountOpts {
-                        session_policy: Some(session_policy),
-                        access_key: access_key.to_string(),
-                        secret_key: secret,
-                        name: None,
-                        description: None,
-                        expiration: None,
-                        allow_site_replicator_account: true,
-                        claims: None,
-                        status: None,
-                    },
-                )
-                .await
-                .map_err(ApiError::from)?;
-            "account_unreadable"
-        }
-        Err(err) => return Err(ApiError::from(err).into()),
-    };
-
-    warn!(
-        event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-        component = LOG_COMPONENT_ADMIN,
-        subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-        result = "service_account_repaired",
-        reason,
-        parent = %parent_user,
-        "admin site replication state"
-    );
-
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Rebuild every replicated bucket's outbound rules and targets from the current peer set.
@@ -1921,50 +1949,53 @@ async fn reconcile_site_replicator_service_account() -> S3Result<()> {
 /// builders only run on bucket creation, peer bucket-ops and metadata pushes — so without a
 /// pass here an upgraded site keeps the broken rules until someone recreates the bucket.
 /// Reconciliation is a no-op write-wise when the rules already match.
-async fn reconcile_site_replication_buckets() -> S3Result<()> {
-    let Some(runtime) = runtime_site_replication_targets().await? else {
-        return Ok(());
-    };
-    let Some(store) = current_object_store_handle() else {
-        return Ok(());
-    };
-    let buckets = store.list_bucket(&BucketOptions::default()).await.map_err(ApiError::from)?;
+fn reconcile_site_replication_buckets() -> BoxFuture<'static, S3Result<()>> {
+    async move {
+        let Some(runtime) = runtime_site_replication_targets().await? else {
+            return Ok(());
+        };
+        let Some(store) = current_object_store_handle() else {
+            return Ok(());
+        };
+        let buckets = store.list_bucket(&BucketOptions::default()).await.map_err(ApiError::from)?;
 
-    for bucket in buckets {
-        if crate::admin::storage_api::bucket::metadata::BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket.name) {
-            continue;
-        }
-        if let Err(err) = ensure_site_replication_bucket_setup_with_runtime(&bucket.name, &runtime).await {
-            warn!(
-                event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-                component = LOG_COMPONENT_ADMIN,
-                subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-                bucket = %bucket.name,
-                result = "bucket_reconcile_failed",
-                error = ?err,
-                "admin site replication state"
-            );
-            continue;
+        for bucket in buckets {
+            if crate::admin::storage_api::bucket::metadata::BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket.name) {
+                continue;
+            }
+            if let Err(err) = ensure_site_replication_bucket_setup_with_runtime(&bucket.name, &runtime).await {
+                warn!(
+                    event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                    component = LOG_COMPONENT_ADMIN,
+                    subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                    bucket = %bucket.name,
+                    result = "bucket_reconcile_failed",
+                    error = ?err,
+                    "admin site replication state"
+                );
+                continue;
+            }
+
+            // Once per bucket per pass, so an operator sees a rule that resolves to nothing
+            // without the replication hot path logging it for every object. Reconciliation
+            // cannot fix this case: the rules are right and the peer endpoint is not reachable.
+            if let Ok(metadata) = metadata_sys::get(&bucket.name).await
+                && !site_replication_targets_online(&bucket.name, &metadata.replication_config_xml).await
+            {
+                warn!(
+                    event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                    component = LOG_COMPONENT_ADMIN,
+                    subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                    bucket = %bucket.name,
+                    result = "replication_target_offline",
+                    "a site replication rule has no usable remote target; objects for it are not replicating"
+                );
+            }
         }
 
-        // Once per bucket per pass, so an operator sees a rule that resolves to nothing
-        // without the replication hot path logging it for every object. Reconciliation
-        // cannot fix this case: the rules are right and the peer endpoint is not reachable.
-        if let Ok(metadata) = metadata_sys::get(&bucket.name).await
-            && !site_replication_targets_online(&bucket.name, &metadata.replication_config_xml).await
-        {
-            warn!(
-                event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-                component = LOG_COMPONENT_ADMIN,
-                subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-                bucket = %bucket.name,
-                result = "replication_target_offline",
-                "a site replication rule has no usable remote target; objects for it are not replicating"
-            );
-        }
+        Ok(())
     }
-
-    Ok(())
+    .boxed()
 }
 
 /// Repair drifted site-replication wiring: the service account first, since the bucket pass
@@ -2158,51 +2189,55 @@ async fn send_site_replication_bootstrap_plan(
     Ok(())
 }
 
-async fn bootstrap_existing_metadata_after_add(
-    state: &SiteReplicationState,
-    local_peer: &PeerInfo,
-    service_account_secret_key: &str,
-) -> SiteReplicationErrorSummary {
-    let info = match build_sr_info(state, local_peer).await {
-        Ok(info) => info,
-        Err(err) => {
-            let mut errors = SiteReplicationErrorSummary::default();
-            errors.push(format!("local snapshot failed: {err}"));
-            return errors;
-        }
-    };
-    let plan = match build_site_replication_bootstrap_plan(&info).await {
-        Ok(plan) => plan,
-        Err(err) => {
-            let mut errors = SiteReplicationErrorSummary::default();
-            errors.push(format!("bootstrap plan failed: {err}"));
-            return errors;
-        }
-    };
+fn bootstrap_existing_metadata_after_add<'a>(
+    state: &'a SiteReplicationState,
+    local_peer: &'a PeerInfo,
+    service_account_secret_key: &'a str,
+) -> BoxFuture<'a, SiteReplicationErrorSummary> {
+    async move {
+        let info = match build_sr_info(state, local_peer).await {
+            Ok(info) => info,
+            Err(err) => {
+                let mut errors = SiteReplicationErrorSummary::default();
+                errors.push(format!("local snapshot failed: {err}"));
+                return errors;
+            }
+        };
+        let plan = match build_site_replication_bootstrap_plan(&info).await {
+            Ok(plan) => plan,
+            Err(err) => {
+                let mut errors = SiteReplicationErrorSummary::default();
+                errors.push(format!("bootstrap plan failed: {err}"));
+                return errors;
+            }
+        };
 
-    let mut errors = SiteReplicationErrorSummary::default();
-    for peer in state.peers.values() {
-        if peer.deployment_id == local_peer.deployment_id || same_identity_endpoint(&peer.endpoint, &local_peer.endpoint) {
-            continue;
+        let mut errors = SiteReplicationErrorSummary::default();
+        for peer in state.peers.values() {
+            if peer.deployment_id == local_peer.deployment_id || same_identity_endpoint(&peer.endpoint, &local_peer.endpoint) {
+                continue;
+            }
+
+            if let Err(err) =
+                send_site_replication_bootstrap_plan(peer, &state.service_account_access_key, service_account_secret_key, &plan)
+                    .await
+            {
+                let detail = summarize_peer_error_detail(&err.to_string());
+                warn!(
+                    component = LOG_COMPONENT_ADMIN,
+                    subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                    event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                    peer = %peer.endpoint,
+                    error = %detail,
+                    "site replication bootstrap metadata sync failed"
+                );
+                errors.push(format!("{}: {detail}", peer.endpoint));
+            }
         }
 
-        if let Err(err) =
-            send_site_replication_bootstrap_plan(peer, &state.service_account_access_key, service_account_secret_key, &plan).await
-        {
-            let detail = summarize_peer_error_detail(&err.to_string());
-            warn!(
-                component = LOG_COMPONENT_ADMIN,
-                subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-                event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-                peer = %peer.endpoint,
-                error = %detail,
-                "site replication bootstrap metadata sync failed"
-            );
-            errors.push(format!("{}: {detail}", peer.endpoint));
-        }
+        errors
     }
-
-    errors
+    .boxed()
 }
 
 /// The OpenID half of the IDP settings a site reports to its site-replication
@@ -2983,138 +3018,144 @@ fn peer_states_from_infos(
         .collect()
 }
 
-async fn build_status_info(state: &SiteReplicationState, local_peer: &PeerInfo, uri: &Uri) -> S3Result<SRStatusInfo> {
-    let opts = sr_status_options(uri);
-    let mut local_info = Some(filter_sr_info(build_sr_info(state, local_peer).await?, &opts));
-    let metrics_requested = opts.metrics || opts.include_all_defaults() || opts.entity == SREntityType::Bucket;
-    let service_account_secret_key = if state.enabled() && !state.service_account_access_key.is_empty() {
-        site_replicator_service_account_secret(&state.service_account_access_key)
-            .await
-            .ok()
-    } else {
-        None
-    };
+fn build_status_info<'a>(
+    state: &'a SiteReplicationState,
+    local_peer: &'a PeerInfo,
+    uri: &'a Uri,
+) -> BoxFuture<'a, S3Result<SRStatusInfo>> {
+    Box::pin(async move {
+        let opts = sr_status_options(uri);
+        let mut local_info = Some(filter_sr_info(build_sr_info(state, local_peer).await?, &opts));
+        let metrics_requested = opts.metrics || opts.include_all_defaults() || opts.entity == SREntityType::Bucket;
+        let service_account_secret_key = if state.enabled() && !state.service_account_access_key.is_empty() {
+            site_replicator_service_account_secret(&state.service_account_access_key)
+                .await
+                .ok()
+        } else {
+            None
+        };
 
-    let mut site_infos = BTreeMap::new();
-    let mut reachable_peers = HashSet::new();
-    let mut peer_errors = BTreeMap::new();
-    for (deployment_id, peer) in &state.peers {
-        if deployment_id == &local_peer.deployment_id || same_identity_endpoint(&peer.endpoint, &local_peer.endpoint) {
-            site_infos.insert(deployment_id.clone(), local_info.take().unwrap_or_default());
-            reachable_peers.insert(deployment_id.clone());
-            continue;
-        }
+        let mut site_infos = BTreeMap::new();
+        let mut reachable_peers = HashSet::new();
+        let mut peer_errors = BTreeMap::new();
+        for (deployment_id, peer) in &state.peers {
+            if deployment_id == &local_peer.deployment_id || same_identity_endpoint(&peer.endpoint, &local_peer.endpoint) {
+                site_infos.insert(deployment_id.clone(), local_info.take().unwrap_or_default());
+                reachable_peers.insert(deployment_id.clone());
+                continue;
+            }
 
-        match service_account_secret_key.as_deref() {
-            Some(secret_key) => match fetch_peer_sr_info(peer, state, secret_key, uri).await {
-                Ok(peer_info) => {
-                    site_infos.insert(deployment_id.clone(), filter_sr_info(peer_info, &opts));
-                    reachable_peers.insert(deployment_id.clone());
-                }
-                Err(err) => {
+            match service_account_secret_key.as_deref() {
+                Some(secret_key) => match fetch_peer_sr_info(peer, state, secret_key, uri).await {
+                    Ok(peer_info) => {
+                        site_infos.insert(deployment_id.clone(), filter_sr_info(peer_info, &opts));
+                        reachable_peers.insert(deployment_id.clone());
+                    }
+                    Err(err) => {
+                        warn!(
+                            event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                            component = LOG_COMPONENT_ADMIN,
+                            subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                            peer = %peer.endpoint,
+                            result = "peer_metainfo_fetch_failed",
+                            error = ?err,
+                            "admin site replication state"
+                        );
+                        peer_errors.insert(deployment_id.clone(), status_peer_error(peer, err.to_string()));
+                        site_infos.insert(deployment_id.clone(), SRInfo::default());
+                    }
+                },
+                None => {
                     warn!(
                         event = EVENT_ADMIN_SITE_REPLICATION_STATE,
                         component = LOG_COMPONENT_ADMIN,
                         subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
                         peer = %peer.endpoint,
-                        result = "peer_metainfo_fetch_failed",
-                        error = ?err,
+                        result = "site_replication_service_account_missing",
                         "admin site replication state"
                     );
-                    peer_errors.insert(deployment_id.clone(), status_peer_error(peer, err.to_string()));
+                    peer_errors.insert(
+                        deployment_id.clone(),
+                        status_peer_error(peer, "site replication service account secret unavailable".to_string()),
+                    );
                     site_infos.insert(deployment_id.clone(), SRInfo::default());
                 }
-            },
-            None => {
-                warn!(
-                    event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-                    component = LOG_COMPONENT_ADMIN,
-                    subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-                    peer = %peer.endpoint,
-                    result = "site_replication_service_account_missing",
-                    "admin site replication state"
-                );
-                peer_errors.insert(
-                    deployment_id.clone(),
-                    status_peer_error(peer, "site replication service account secret unavailable".to_string()),
-                );
-                site_infos.insert(deployment_id.clone(), SRInfo::default());
-            }
+            };
+        }
+
+        let max_buckets = site_infos.values().map(|info| info.buckets.len()).max().unwrap_or(0);
+        let max_users = site_infos.values().map(|info| info.user_info_map.len()).max().unwrap_or(0);
+        let max_groups = site_infos.values().map(|info| info.group_desc_map.len()).max().unwrap_or(0);
+        let max_policies = site_infos.values().map(|info| info.policies.len()).max().unwrap_or(0);
+        let max_ilm_expiry_rules = site_infos.values().map(|info| info.ilm_expiry_rules.len()).max().unwrap_or(0);
+
+        let mut status = SRStatusInfo {
+            enabled: state.enabled(),
+            max_buckets,
+            max_users,
+            max_groups,
+            max_policies,
+            max_ilm_expiry_rules,
+            sites: state.peers.clone(),
+            peer_errors,
+            pending_operation: pending_operation_for_state(state, local_peer),
+            retry_stats: retry_stats_for_state(state),
+            api_version: Some(SITE_REPL_API_VERSION.to_string()),
+            ..Default::default()
         };
-    }
 
-    let max_buckets = site_infos.values().map(|info| info.buckets.len()).max().unwrap_or(0);
-    let max_users = site_infos.values().map(|info| info.user_info_map.len()).max().unwrap_or(0);
-    let max_groups = site_infos.values().map(|info| info.group_desc_map.len()).max().unwrap_or(0);
-    let max_policies = site_infos.values().map(|info| info.policies.len()).max().unwrap_or(0);
-    let max_ilm_expiry_rules = site_infos.values().map(|info| info.ilm_expiry_rules.len()).max().unwrap_or(0);
+        for deployment_id in state.peers.keys() {
+            status.stats_summary.insert(
+                deployment_id.clone(),
+                SRSiteSummary {
+                    api_version: Some(SITE_REPL_API_VERSION.to_string()),
+                    ..Default::default()
+                },
+            );
+        }
+        merge_bucket_status_info(&mut status, &site_infos, &opts);
+        merge_policy_status_info(&mut status, &site_infos, &opts);
+        for (deployment_id, info) in &site_infos {
+            merge_status_info_for_site(&mut status, deployment_id, info, &opts);
+        }
+        prune_in_sync_status_details(&mut status, &opts);
 
-    let mut status = SRStatusInfo {
-        enabled: state.enabled(),
-        max_buckets,
-        max_users,
-        max_groups,
-        max_policies,
-        max_ilm_expiry_rules,
-        sites: state.peers.clone(),
-        peer_errors,
-        pending_operation: pending_operation_for_state(state, local_peer),
-        retry_stats: retry_stats_for_state(state),
-        api_version: Some(SITE_REPL_API_VERSION.to_string()),
-        ..Default::default()
-    };
+        // Fix 2: derive sync_state from real signals — reachability + replication rule completeness
+        // instead of always returning SyncStatus::Unknown as stored in the persisted peer map.
+        {
+            let peer_has_replication_issue: HashMap<String, bool> = status
+                .sites
+                .keys()
+                .map(|dep_id| {
+                    let has_issue = status
+                        .bucket_stats
+                        .values()
+                        .any(|by_dep| by_dep.get(dep_id.as_str()).is_some_and(|s| s.replication_cfg_mismatch));
+                    (dep_id.clone(), has_issue)
+                })
+                .collect();
 
-    for deployment_id in state.peers.keys() {
-        status.stats_summary.insert(
-            deployment_id.clone(),
-            SRSiteSummary {
-                api_version: Some(SITE_REPL_API_VERSION.to_string()),
-                ..Default::default()
-            },
-        );
-    }
-    merge_bucket_status_info(&mut status, &site_infos, &opts);
-    merge_policy_status_info(&mut status, &site_infos, &opts);
-    for (deployment_id, info) in &site_infos {
-        merge_status_info_for_site(&mut status, deployment_id, info, &opts);
-    }
-    prune_in_sync_status_details(&mut status, &opts);
-
-    // Fix 2: derive sync_state from real signals — reachability + replication rule completeness
-    // instead of always returning SyncStatus::Unknown as stored in the persisted peer map.
-    {
-        let peer_has_replication_issue: HashMap<String, bool> = status
-            .sites
-            .keys()
-            .map(|dep_id| {
-                let has_issue = status
-                    .bucket_stats
-                    .values()
-                    .any(|by_dep| by_dep.get(dep_id.as_str()).is_some_and(|s| s.replication_cfg_mismatch));
-                (dep_id.clone(), has_issue)
-            })
-            .collect();
-
-        for (deployment_id, peer) in status.sites.iter_mut() {
-            if !reachable_peers.contains(deployment_id) {
-                peer.sync_state = SyncStatus::Unknown;
-            } else if peer_has_replication_issue.get(deployment_id).copied().unwrap_or(false) {
-                peer.sync_state = SyncStatus::Disable;
-            } else {
-                peer.sync_state = SyncStatus::Enable;
+            for (deployment_id, peer) in status.sites.iter_mut() {
+                if !reachable_peers.contains(deployment_id) {
+                    peer.sync_state = SyncStatus::Unknown;
+                } else if peer_has_replication_issue.get(deployment_id).copied().unwrap_or(false) {
+                    peer.sync_state = SyncStatus::Disable;
+                } else {
+                    peer.sync_state = SyncStatus::Enable;
+                }
             }
         }
-    }
 
-    if metrics_requested {
-        status.metrics = build_metrics_summary(local_peer, &state.peers, &reachable_peers).await;
-    }
+        if metrics_requested {
+            status.metrics = build_metrics_summary(local_peer, &state.peers, &reachable_peers).await;
+        }
 
-    if opts.peer_state {
-        status.peer_states = peer_states_from_infos(site_infos, &reachable_peers);
-    }
+        if opts.peer_state {
+            status.peer_states = peer_states_from_infos(site_infos, &reachable_peers);
+        }
 
-    Ok(status)
+        Ok(status)
+    })
 }
 
 fn merge_add_sites(
@@ -3512,30 +3553,36 @@ fn endpoint_refresh_route_endpoints(target: &PeerInfo, pending: &PendingEndpoint
     Ok(endpoints)
 }
 
-async fn endpoint_refresh_route_transports(target: &PeerInfo, pending: &PendingEndpointRefresh) -> S3Result<Vec<PeerTransport>> {
-    let mut transports = Vec::new();
-    let mut first_error = None;
-    for connection in endpoint_refresh_route_endpoints(target, pending)? {
-        match site_replication_client_for(&connection).await {
-            Ok(client) => transports.push(PeerTransport { connection, client }),
-            Err(err) if first_error.is_none() => {
-                first_error = Some(S3Error::with_message(
-                    S3ErrorCode::InternalError,
-                    format!("initialize persisted site replication peer `{}` transport failed: {err}", target.endpoint),
-                ));
+fn endpoint_refresh_route_transports<'a>(
+    target: &'a PeerInfo,
+    pending: &'a PendingEndpointRefresh,
+) -> BoxFuture<'a, S3Result<Vec<PeerTransport>>> {
+    async move {
+        let mut transports = Vec::new();
+        let mut first_error = None;
+        for connection in endpoint_refresh_route_endpoints(target, pending)? {
+            match site_replication_client_for(&connection).await {
+                Ok(client) => transports.push(PeerTransport { connection, client }),
+                Err(err) if first_error.is_none() => {
+                    first_error = Some(S3Error::with_message(
+                        S3ErrorCode::InternalError,
+                        format!("initialize persisted site replication peer `{}` transport failed: {err}", target.endpoint),
+                    ));
+                }
+                Err(_) => {}
             }
-            Err(_) => {}
         }
+        if transports.is_empty() {
+            return Err(first_error.unwrap_or_else(|| {
+                S3Error::with_message(
+                    S3ErrorCode::InternalError,
+                    format!("site replication peer `{}` has no usable transport", target.endpoint),
+                )
+            }));
+        }
+        Ok(transports)
     }
-    if transports.is_empty() {
-        return Err(first_error.unwrap_or_else(|| {
-            S3Error::with_message(
-                S3ErrorCode::InternalError,
-                format!("site replication peer `{}` has no usable transport", target.endpoint),
-            )
-        }));
-    }
-    Ok(transports)
+    .boxed()
 }
 
 fn endpoint_refresh_remote_targets<'a>(
@@ -3691,69 +3738,71 @@ fn peer_bucket_names_from_metainfo(endpoint: &str, body: &[u8]) -> S3Result<Vec<
     Ok(buckets.keys().cloned().collect())
 }
 
-async fn refresh_legacy_peer_bucket_targets(
-    target: &PeerInfo,
-    pending: &PendingEndpointRefresh,
-    access_key: &str,
-    secret_key: &str,
-) -> S3Result<()> {
-    let transports = endpoint_refresh_route_transports(target, pending).await?;
-    send_endpoint_refresh_admin_request_with_transports(
-        target,
-        &transports,
-        SITE_REPLICATION_PEER_EDIT_PATH,
-        access_key,
-        secret_key,
-        &pending.peer,
-    )
-    .await?;
+fn refresh_legacy_peer_bucket_targets<'a>(
+    target: &'a PeerInfo,
+    pending: &'a PendingEndpointRefresh,
+    access_key: &'a str,
+    secret_key: &'a str,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let transports = endpoint_refresh_route_transports(target, pending).await?;
+        send_endpoint_refresh_admin_request_with_transports(
+            target,
+            &transports,
+            SITE_REPLICATION_PEER_EDIT_PATH,
+            access_key,
+            secret_key,
+            &pending.peer,
+        )
+        .await?;
 
-    let buckets = legacy_peer_bucket_names_with_transports(target, &transports, access_key, secret_key).await?;
-    let mut configure_operation = None;
-    for bucket in &buckets {
-        if let Some(operation) = configure_operation {
-            let path = bootstrap_bucket_op_path(bucket, operation);
-            send_endpoint_refresh_admin_request_with_transports(
+        let buckets = legacy_peer_bucket_names_with_transports(target, &transports, access_key, secret_key).await?;
+        let mut configure_operation = None;
+        for bucket in &buckets {
+            if let Some(operation) = configure_operation {
+                let path = bootstrap_bucket_op_path(bucket, operation);
+                send_endpoint_refresh_admin_request_with_transports(
+                    target,
+                    &transports,
+                    &path,
+                    access_key,
+                    secret_key,
+                    &serde_json::json!({}),
+                )
+                .await?;
+                continue;
+            }
+
+            let minio_path = bootstrap_bucket_op_path(bucket, "ConfigureReplication");
+            let (status, _) = send_endpoint_refresh_admin_request_raw_with_transports(
                 target,
                 &transports,
-                &path,
+                &minio_path,
                 access_key,
                 secret_key,
                 &serde_json::json!({}),
             )
             .await?;
-            continue;
+            if status.is_success() {
+                configure_operation = Some("ConfigureReplication");
+                continue;
+            }
+
+            let rustfs_path = bootstrap_bucket_op_path(bucket, SITE_REPLICATION_BUCKET_OP_CONFIGURE_REPLICATION);
+            send_endpoint_refresh_admin_request_with_transports(
+                target,
+                &transports,
+                &rustfs_path,
+                access_key,
+                secret_key,
+                &serde_json::json!({}),
+            )
+            .await?;
+            configure_operation = Some(SITE_REPLICATION_BUCKET_OP_CONFIGURE_REPLICATION);
         }
 
-        let minio_path = bootstrap_bucket_op_path(bucket, "ConfigureReplication");
-        let (status, _) = send_endpoint_refresh_admin_request_raw_with_transports(
-            target,
-            &transports,
-            &minio_path,
-            access_key,
-            secret_key,
-            &serde_json::json!({}),
-        )
-        .await?;
-        if status.is_success() {
-            configure_operation = Some("ConfigureReplication");
-            continue;
-        }
-
-        let rustfs_path = bootstrap_bucket_op_path(bucket, SITE_REPLICATION_BUCKET_OP_CONFIGURE_REPLICATION);
-        send_endpoint_refresh_admin_request_with_transports(
-            target,
-            &transports,
-            &rustfs_path,
-            access_key,
-            secret_key,
-            &serde_json::json!({}),
-        )
-        .await?;
-        configure_operation = Some(SITE_REPLICATION_BUCKET_OP_CONFIGURE_REPLICATION);
-    }
-
-    Ok(())
+        Ok(())
+    })
 }
 
 fn align_peer_edit_deployment_id(state: &SiteReplicationState, incoming: &mut PeerInfo) {
@@ -4318,38 +4367,45 @@ fn rotation_secret_candidates(pending: &PendingRotation, current_secret: Option<
 /// secret the peers still sign with) until an operator re-ran the rotation.
 ///
 /// Callers must hold the lifecycle guard.
-async fn drive_pending_rotation(pending: &PendingRotation, local_peer: &PeerInfo) -> S3Result<(Vec<String>, bool)> {
-    // Capture the still-installed secret BEFORE the overwrite below: on the
-    // first drive of a fresh rotation this is the secret the peers hold, and
-    // it must be able to sign the join push — with only the new secret as a
-    // candidate every peer rejects the push and the rotation wedges.
-    let current_secret = site_replicator_service_account_secret(&pending.access_key).await.ok();
-    if let Some(current_secret) = current_secret.clone() {
-        record_pending_rotation_secret_candidate(&pending.id, current_secret).await?;
-    }
-    let secret_candidates = rotation_secret_candidates(pending, current_secret);
+fn drive_pending_rotation<'a>(
+    pending: &'a PendingRotation,
+    local_peer: &'a PeerInfo,
+) -> BoxFuture<'a, S3Result<(Vec<String>, bool)>> {
+    Box::pin(async move {
+        // Capture the still-installed secret BEFORE the overwrite below: on the
+        // first drive of a fresh rotation this is the secret the peers hold, and
+        // it must be able to sign the join push — with only the new secret as a
+        // candidate every peer rejects the push and the rotation wedges.
+        let current_secret = site_replicator_service_account_secret(&pending.access_key).await.ok();
+        if let Some(current_secret) = current_secret.clone() {
+            record_pending_rotation_secret_candidate(&pending.id, current_secret).await?;
+        }
+        let secret_candidates = rotation_secret_candidates(pending, current_secret);
 
-    set_site_replicator_service_account_secret(&pending.parent, pending.new_secret_key.clone()).await?;
-    refresh_bucket_targets_after_service_account_rotation().await;
+        set_site_replicator_service_account_secret(&pending.parent, pending.new_secret_key.clone()).await?;
+        refresh_bucket_targets_after_service_account_rotation().await;
 
-    let join_req = SRPeerJoinReq {
-        svc_acct_access_key: pending.access_key.clone(),
-        svc_acct_secret_key: pending.new_secret_key.clone(),
-        svc_acct_parent: pending.parent.clone(),
-        peers: pending.peers.clone(),
-        updated_at: pending.updated_at,
-    };
+        let join_req = SRPeerJoinReq {
+            svc_acct_access_key: pending.access_key.clone(),
+            svc_acct_secret_key: pending.new_secret_key.clone(),
+            svc_acct_parent: pending.parent.clone(),
+            peers: pending.peers.clone(),
+            updated_at: pending.updated_at,
+        };
 
-    let mut peer_errors = Vec::new();
-    for peer in pending_peers_awaiting_notification(&pending.peers, local_peer, &pending.acked_deployment_ids) {
-        // A superseded join returns BEFORE `apply_iam`, so a no-op answer
-        // means the peer never installed the new secret. Acking it would
-        // finalize a rotation half the mesh cannot authenticate against
-        // (rustfs/rustfs#5963).
-        let rotation_error =
-            match PeerAdminRequest::put(&runtime_peer_connection(peer)?, SITE_REPLICATION_PEER_JOIN_PATH, &pending.access_key)
-                .send_with_secret_candidates(&secret_candidates, &join_req)
-                .await
+        let mut peer_errors = Vec::new();
+        for peer in pending_peers_awaiting_notification(&pending.peers, local_peer, &pending.acked_deployment_ids) {
+            // A superseded join returns BEFORE `apply_iam`, so a no-op answer
+            // means the peer never installed the new secret. Acking it would
+            // finalize a rotation half the mesh cannot authenticate against
+            // (rustfs/rustfs#5963).
+            let rotation_error = match PeerAdminRequest::put(
+                &runtime_peer_connection(peer)?,
+                SITE_REPLICATION_PEER_JOIN_PATH,
+                &pending.access_key,
+            )
+            .send_with_secret_candidates(&secret_candidates, &join_req)
+            .await
             {
                 Err(err) => Some(summarize_peer_error_detail(&format!("{}: {err}", peer.endpoint))),
                 Ok(body) => match parse_peer_join_response(&body, peer.clone()) {
@@ -4364,24 +4420,25 @@ async fn drive_pending_rotation(pending: &PendingRotation, local_peer: &PeerInfo
                     Ok(_) | Err(_) => None,
                 },
             };
-        if let Some(detail) = rotation_error {
-            warn!(
-                event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-                component = LOG_COMPONENT_ADMIN,
-                subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-                peer = %peer.endpoint,
-                result = "service_account_rotation_failed",
-                error = %detail,
-                "admin site replication state"
-            );
-            peer_errors.push(detail);
-        } else {
-            mark_pending_rotation_peer_acked(&pending.id, &peer.deployment_id).await?;
+            if let Some(detail) = rotation_error {
+                warn!(
+                    event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                    component = LOG_COMPONENT_ADMIN,
+                    subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                    peer = %peer.endpoint,
+                    result = "service_account_rotation_failed",
+                    error = %detail,
+                    "admin site replication state"
+                );
+                peer_errors.push(detail);
+            } else {
+                mark_pending_rotation_peer_acked(&pending.id, &peer.deployment_id).await?;
+            }
         }
-    }
 
-    let complete = finalize_pending_rotation_if_complete(&pending.id, local_peer).await?;
-    Ok((peer_errors, complete))
+        let complete = finalize_pending_rotation_if_complete(&pending.id, local_peer).await?;
+        Ok((peer_errors, complete))
+    })
 }
 
 /// The reconcile tick's half of [`drive_pending_rotation`]: resume the rotation
@@ -4469,66 +4526,68 @@ async fn finalize_pending_endpoint_refresh_if_complete(refresh_id: &str, service
     .await
 }
 
-async fn drive_pending_endpoint_refresh(
-    state: &SiteReplicationState,
-    pending: &PendingEndpointRefresh,
-) -> S3Result<(Vec<String>, bool)> {
-    if state.service_account_access_key.is_empty() {
-        return Err(s3_error!(InvalidRequest, "site replication service account is not configured"));
-    }
-    let service_account_secret_key = site_replicator_service_account_secret(&state.service_account_access_key).await?;
-    let local_peer = current_local_runtime_peer(state);
-    let required = pending_endpoint_refresh_required_peer_ids(state, pending, &local_peer);
-    let mut peer_errors = Vec::new();
+fn drive_pending_endpoint_refresh<'a>(
+    state: &'a SiteReplicationState,
+    pending: &'a PendingEndpointRefresh,
+) -> BoxFuture<'a, S3Result<(Vec<String>, bool)>> {
+    Box::pin(async move {
+        if state.service_account_access_key.is_empty() {
+            return Err(s3_error!(InvalidRequest, "site replication service account is not configured"));
+        }
+        let service_account_secret_key = site_replicator_service_account_secret(&state.service_account_access_key).await?;
+        let local_peer = current_local_runtime_peer(state);
+        let required = pending_endpoint_refresh_required_peer_ids(state, pending, &local_peer);
+        let mut peer_errors = Vec::new();
 
-    for target in pending.remote_peers.values().filter(|target| {
-        required.contains(&target.deployment_id) && !pending.acked_deployment_ids.contains(&target.deployment_id)
-    }) {
-        let refreshed = async {
-            let (status, body) = send_endpoint_refresh_admin_request_raw(
-                target,
-                pending,
-                SITE_REPLICATION_PEER_EDIT_CAPABILITY_PATH,
-                &state.service_account_access_key,
-                &service_account_secret_key,
-                &(),
-            )
-            .await?;
-            if endpoint_refresh_capability_supported(target, status, &body)? {
-                let request = EndpointRefreshRequest {
-                    id: pending.id.clone(),
-                    peer: pending.peer.clone(),
-                };
-                let body = send_endpoint_refresh_admin_request(
+        for target in pending.remote_peers.values().filter(|target| {
+            required.contains(&target.deployment_id) && !pending.acked_deployment_ids.contains(&target.deployment_id)
+        }) {
+            let refreshed = async {
+                let (status, body) = send_endpoint_refresh_admin_request_raw(
                     target,
                     pending,
-                    SITE_REPLICATION_PEER_EDIT_REFRESH_PATH,
+                    SITE_REPLICATION_PEER_EDIT_CAPABILITY_PATH,
                     &state.service_account_access_key,
                     &service_account_secret_key,
-                    &request,
+                    &(),
                 )
                 .await?;
-                parse_endpoint_refresh_status(target, &body)
-            } else {
-                refresh_legacy_peer_bucket_targets(
-                    target,
-                    pending,
-                    &state.service_account_access_key,
-                    &service_account_secret_key,
-                )
-                .await
+                if endpoint_refresh_capability_supported(target, status, &body)? {
+                    let request = EndpointRefreshRequest {
+                        id: pending.id.clone(),
+                        peer: pending.peer.clone(),
+                    };
+                    let body = send_endpoint_refresh_admin_request(
+                        target,
+                        pending,
+                        SITE_REPLICATION_PEER_EDIT_REFRESH_PATH,
+                        &state.service_account_access_key,
+                        &service_account_secret_key,
+                        &request,
+                    )
+                    .await?;
+                    parse_endpoint_refresh_status(target, &body)
+                } else {
+                    refresh_legacy_peer_bucket_targets(
+                        target,
+                        pending,
+                        &state.service_account_access_key,
+                        &service_account_secret_key,
+                    )
+                    .await
+                }
+            }
+            .await;
+
+            match refreshed {
+                Ok(()) => mark_pending_endpoint_refresh_peer_acked(&pending.id, &target.deployment_id).await?,
+                Err(err) => peer_errors.push(summarize_peer_error_detail(&format!("{}: {err}", target.endpoint))),
             }
         }
-        .await;
 
-        match refreshed {
-            Ok(()) => mark_pending_endpoint_refresh_peer_acked(&pending.id, &target.deployment_id).await?,
-            Err(err) => peer_errors.push(summarize_peer_error_detail(&format!("{}: {err}", target.endpoint))),
-        }
-    }
-
-    let complete = finalize_pending_endpoint_refresh_if_complete(&pending.id, &service_account_secret_key).await?;
-    Ok((peer_errors, complete))
+        let complete = finalize_pending_endpoint_refresh_if_complete(&pending.id, &service_account_secret_key).await?;
+        Ok((peer_errors, complete))
+    })
 }
 
 /// The coordinator of an endpoint edit snapshots the topology it must fan out
@@ -4629,83 +4688,93 @@ async fn clear_pending_remove(remove_id: &str) -> S3Result<()> {
 ///
 /// Callers must hold the lifecycle guard: this both notifies peers and, on the
 /// final step, takes the bucket-op write lock to clean up local rules.
-async fn drive_pending_remove(pending_remove: &PendingRemove, local_peer: &PeerInfo) -> S3Result<(Vec<String>, bool)> {
-    let mut peer_errors = Vec::new();
-    let mut secret_candidates = pending_remove.secret_candidates.clone();
-    if pending_remove.service_account_access_key.is_empty() {
-        peer_errors.push("site replication service account unavailable".to_string());
-    } else if let Ok(service_account_secret_key) =
-        site_replicator_service_account_secret(&pending_remove.service_account_access_key).await
-    {
-        record_pending_remove_secret_candidate(&pending_remove.id, service_account_secret_key.clone()).await?;
-        push_unique_secret_candidate(&mut secret_candidates, service_account_secret_key);
-    }
-
-    if secret_candidates.is_empty() {
-        peer_errors.push("site replication service account secret unavailable".to_string());
-    } else {
-        for peer in
-            pending_peers_awaiting_notification(&pending_remove.original_peers, local_peer, &pending_remove.acked_deployment_ids)
+fn drive_pending_remove<'a>(
+    pending_remove: &'a PendingRemove,
+    local_peer: &'a PeerInfo,
+) -> BoxFuture<'a, S3Result<(Vec<String>, bool)>> {
+    Box::pin(async move {
+        let mut peer_errors = Vec::new();
+        let mut secret_candidates = pending_remove.secret_candidates.clone();
+        if pending_remove.service_account_access_key.is_empty() {
+            peer_errors.push("site replication service account unavailable".to_string());
+        } else if let Ok(service_account_secret_key) =
+            site_replicator_service_account_secret(&pending_remove.service_account_access_key).await
         {
-            let remove_path = format!(
-                "{SITE_REPLICATION_PEER_REMOVE_PATH}?remove-id={}&remove-at={}",
-                pending_remove.id,
-                pending_remove
-                    .updated_at
-                    .map(|stamp| stamp.unix_timestamp_nanos())
-                    .unwrap_or_default()
-            );
-            if let Err(err) =
-                PeerAdminRequest::put(&runtime_peer_connection(peer)?, &remove_path, &pending_remove.service_account_access_key)
-                    .send_with_secret_candidates(&secret_candidates, &pending_remove.req)
-                    .await
-            {
-                let err_detail = summarize_peer_error_detail(&format!("{}: {err}", peer.endpoint));
-                warn!(
-                    event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-                    component = LOG_COMPONENT_ADMIN,
-                    subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-                    peer = %peer.endpoint,
-                    result = "peer_remove_notification_failed",
-                    error = %err_detail,
-                    "admin site replication state"
-                );
-                peer_errors.push(err_detail);
-            } else {
-                mark_pending_remove_peer_acked(&pending_remove.id, &peer.deployment_id).await?;
-            }
+            record_pending_remove_secret_candidate(&pending_remove.id, service_account_secret_key.clone()).await?;
+            push_unique_secret_candidate(&mut secret_candidates, service_account_secret_key);
         }
-    }
 
-    let finalize_candidate = pending_remove_ready_to_finalize(&pending_remove.id, local_peer).await?;
-    let complete = if let Some(finalized_remove) = finalize_candidate {
-        let _bucket_op_guard = SITE_REPLICATION_BUCKET_OP_LOCK.write().await;
-        let removed_deployment_ids = removed_deployment_ids_for_pending_remove(&finalized_remove, local_peer);
-        match cleanup_removed_site_replication_buckets(&removed_deployment_ids).await {
-            Ok(removed) => {
-                if removed > 0 {
-                    info!(
+        if secret_candidates.is_empty() {
+            peer_errors.push("site replication service account secret unavailable".to_string());
+        } else {
+            for peer in pending_peers_awaiting_notification(
+                &pending_remove.original_peers,
+                local_peer,
+                &pending_remove.acked_deployment_ids,
+            ) {
+                let remove_path = format!(
+                    "{SITE_REPLICATION_PEER_REMOVE_PATH}?remove-id={}&remove-at={}",
+                    pending_remove.id,
+                    pending_remove
+                        .updated_at
+                        .map(|stamp| stamp.unix_timestamp_nanos())
+                        .unwrap_or_default()
+                );
+                if let Err(err) = PeerAdminRequest::put(
+                    &runtime_peer_connection(peer)?,
+                    &remove_path,
+                    &pending_remove.service_account_access_key,
+                )
+                .send_with_secret_candidates(&secret_candidates, &pending_remove.req)
+                .await
+                {
+                    let err_detail = summarize_peer_error_detail(&format!("{}: {err}", peer.endpoint));
+                    warn!(
                         event = EVENT_ADMIN_SITE_REPLICATION_STATE,
                         component = LOG_COMPONENT_ADMIN,
                         subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-                        removed,
-                        result = "remove_cleanup_completed",
+                        peer = %peer.endpoint,
+                        result = "peer_remove_notification_failed",
+                        error = %err_detail,
                         "admin site replication state"
                     );
+                    peer_errors.push(err_detail);
+                } else {
+                    mark_pending_remove_peer_acked(&pending_remove.id, &peer.deployment_id).await?;
                 }
-                clear_pending_remove(&pending_remove.id).await?;
-                true
-            }
-            Err(err) => {
-                peer_errors.push(summarize_peer_error_detail(&format!("local remove cleanup failed: {err}")));
-                false
             }
         }
-    } else {
-        false
-    };
 
-    Ok((peer_errors, complete))
+        let finalize_candidate = pending_remove_ready_to_finalize(&pending_remove.id, local_peer).await?;
+        let complete = if let Some(finalized_remove) = finalize_candidate {
+            let _bucket_op_guard = SITE_REPLICATION_BUCKET_OP_LOCK.write().await;
+            let removed_deployment_ids = removed_deployment_ids_for_pending_remove(&finalized_remove, local_peer);
+            match cleanup_removed_site_replication_buckets(&removed_deployment_ids).await {
+                Ok(removed) => {
+                    if removed > 0 {
+                        info!(
+                            event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                            component = LOG_COMPONENT_ADMIN,
+                            subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                            removed,
+                            result = "remove_cleanup_completed",
+                            "admin site replication state"
+                        );
+                    }
+                    clear_pending_remove(&pending_remove.id).await?;
+                    true
+                }
+                Err(err) => {
+                    peer_errors.push(summarize_peer_error_detail(&format!("local remove cleanup failed: {err}")));
+                    false
+                }
+            }
+        } else {
+            false
+        };
+
+        Ok((peer_errors, complete))
+    })
 }
 
 /// The reconcile tick's half of [`drive_pending_remove`]: resume the removal
@@ -5241,175 +5310,198 @@ fn prune_removed_site_replication_rules(
     (Some(config), removed)
 }
 
-async fn ensure_site_replication_bucket_targets(bucket: &str) -> S3Result<()> {
-    let expected_incarnation_id = metadata_sys::capture_bucket_metadata_incarnation(bucket)
-        .await
-        .map_err(ApiError::from)?;
-    let _targets_guard = lock_bucket_targets_metadata(bucket).await;
-    let Some(runtime) = runtime_site_replication_targets().await? else {
-        return Ok(());
-    };
-    let config = bucket_replication_config_for_target_refresh(bucket).await?;
-    let written = ensure_site_replication_bucket_targets_with_runtime(
-        bucket,
-        &runtime.state,
-        &runtime.local_peer,
-        config.as_ref(),
-        &runtime.service_account_secret_key,
-        expected_incarnation_id,
-    )
-    .await?;
-    if written {
-        reload_bucket_metadata_on_peers(bucket, "site_replication_bucket_targets", false).await;
-    }
-    Ok(())
-}
-
-async fn ensure_site_replication_bucket_setup(bucket: &str) -> S3Result<bool> {
-    let Some(runtime) = runtime_site_replication_targets().await? else {
-        return Ok(false);
-    };
-    let expected_incarnation_id = metadata_sys::capture_bucket_metadata_incarnation(bucket)
-        .await
-        .map_err(ApiError::from)?;
-    ensure_site_replication_bucket_setup_with_runtime_for_incarnation(bucket, &runtime, expected_incarnation_id).await?;
-    Ok(true)
-}
-
-async fn ensure_site_replication_bucket_setup_for_incarnation(bucket: &str, incarnation_id: Uuid) -> S3Result<bool> {
-    let Some(runtime) = runtime_site_replication_targets().await? else {
-        return Ok(false);
-    };
-    ensure_site_replication_bucket_setup_with_runtime_for_incarnation(bucket, &runtime, incarnation_id).await?;
-    Ok(true)
-}
-
-async fn cleanup_removed_site_replication_bucket(bucket: &str, removed_deployment_ids: &HashSet<String>) -> S3Result<usize> {
-    let incarnation = metadata_sys::capture_bucket_metadata_incarnation(bucket)
-        .await
-        .map_err(ApiError::from)?;
-    let targets_guard = lock_bucket_targets_metadata(bucket).await;
-    let transaction = metadata_sys::acquire_bucket_metadata_transaction_lock_for_incarnation(bucket, incarnation)
-        .await
-        .map_err(ApiError::from)?;
-    let metadata = metadata_sys::get_config_from_disk(bucket).await.map_err(ApiError::from)?;
-    if metadata.bucket_targets_unreadable()
-        || (!metadata.replication_config_xml.is_empty() && metadata.replication_config.is_none())
-    {
-        return Err(s3_error!(
-            InternalError,
-            "unreadable bucket replication metadata cannot be cleared by decommissioning"
-        ));
-    }
-    let config = metadata.replication_config;
-    let original_targets = metadata.bucket_target_config.unwrap_or_default();
-    let removed_arns = removed_site_replication_rule_arns(config.as_ref(), removed_deployment_ids);
-    let (mut targets, removed_targets) =
-        prune_removed_site_replication_bucket_targets(original_targets.clone(), bucket, removed_deployment_ids, &removed_arns);
-    let (updated_config, removed_rules) = match config {
-        Some(config) => prune_removed_site_replication_rules(config, removed_deployment_ids),
-        None => (None, 0),
-    };
-    // A target shared with an operator rule remains operator-owned.
-    if let Some(remaining) = &updated_config {
-        let surviving_arns = remaining.filter_all_replication_target_arns();
-        for target in original_targets.targets.iter() {
-            if surviving_arns.contains(&target.arn) && !targets.targets.iter().any(|kept| kept.arn == target.arn) {
-                targets.targets.push(target.clone());
-            }
-        }
-    }
-    // A shared target's operator resync remains live. Persist cancellation before
-    // either config write so a restart cannot resume a site-only target intent.
-    let surviving_arns = updated_config
-        .as_ref()
-        .map(|config| config.filter_all_replication_target_arns())
-        .unwrap_or_default();
-    let mut canceled_arns = removed_arns;
-    canceled_arns.extend(
-        original_targets
-            .targets
-            .iter()
-            .filter(|original| !targets.targets.iter().any(|remaining| remaining.arn == original.arn))
-            .map(|target| target.arn.clone()),
-    );
-    if let Some(pool) = current_replication_pool_handle() {
-        for arn in canceled_arns.iter().filter(|arn| !surviving_arns.contains(arn)) {
-            pool.cancel_bucket_resync_for_removed_target(bucket, arn)
-                .await
-                .map_err(ApiError::from)?;
-        }
-    }
-    if removed_targets > 0 {
-        let data = serde_json::to_vec(&targets).map_err(|_| s3_error!(InternalError, "cannot encode bucket targets"))?;
-        metadata_sys::update_bucket_targets_under_transaction_lock(&transaction, bucket, data)
+fn ensure_site_replication_bucket_targets<'a>(bucket: &'a str) -> BoxFuture<'a, S3Result<()>> {
+    async move {
+        let expected_incarnation_id = metadata_sys::capture_bucket_metadata_incarnation(bucket)
             .await
             .map_err(ApiError::from)?;
-    }
-    if removed_rules > 0 {
-        if let Some(config) = updated_config {
-            let data = serialize(&config).map_err(|_| s3_error!(InternalError, "cannot encode bucket replication rules"))?;
-            metadata_sys::update_under_transaction_lock(&transaction, bucket, BUCKET_REPLICATION_CONFIG, data)
-                .await
-                .map_err(ApiError::from)?;
-        } else {
-            metadata_sys::delete_under_transaction_lock(&transaction, bucket, BUCKET_REPLICATION_CONFIG)
-                .await
-                .map_err(ApiError::from)?;
+        let _targets_guard = lock_bucket_targets_metadata(bucket).await;
+        let Some(runtime) = runtime_site_replication_targets().await? else {
+            return Ok(());
+        };
+        let config = bucket_replication_config_for_target_refresh(bucket).await?;
+        let written = ensure_site_replication_bucket_targets_with_runtime(
+            bucket,
+            &runtime.state,
+            &runtime.local_peer,
+            config.as_ref(),
+            &runtime.service_account_secret_key,
+            expected_incarnation_id,
+        )
+        .await?;
+        if written {
+            reload_bucket_metadata_on_peers(bucket, "site_replication_bucket_targets", false).await;
         }
+        Ok(())
     }
-    drop(transaction);
-    drop(targets_guard);
-    let removed = removed_targets.saturating_add(removed_rules);
-    if removed > 0 {
-        reload_bucket_metadata_on_peers(bucket, "site_replication_bucket_cleanup", true).await;
-    }
-    // Also dirty an idempotent retry after a previous process persisted configuration.
-    rustfs_scanner::record_scanner_maintenance_change(bucket);
-    Ok(removed)
+    .boxed()
 }
 
-async fn cleanup_removed_site_replication_buckets(removed_deployment_ids: &HashSet<String>) -> S3Result<usize> {
-    if removed_deployment_ids.is_empty() {
-        return Ok(0);
+fn ensure_site_replication_bucket_setup<'a>(bucket: &'a str) -> BoxFuture<'a, S3Result<bool>> {
+    async move {
+        let Some(runtime) = runtime_site_replication_targets().await? else {
+            return Ok(false);
+        };
+        let expected_incarnation_id = metadata_sys::capture_bucket_metadata_incarnation(bucket)
+            .await
+            .map_err(ApiError::from)?;
+        ensure_site_replication_bucket_setup_with_runtime_for_incarnation(bucket, &runtime, expected_incarnation_id).await?;
+        Ok(true)
     }
+    .boxed()
+}
 
-    let store =
-        current_object_store_handle().ok_or_else(|| s3_error!(InternalError, "object store is unavailable during cleanup"))?;
-    let buckets = store.list_bucket(&BucketOptions::default()).await.map_err(ApiError::from)?;
-    let mut removed = 0usize;
+fn ensure_site_replication_bucket_setup_for_incarnation<'a>(
+    bucket: &'a str,
+    incarnation_id: Uuid,
+) -> BoxFuture<'a, S3Result<bool>> {
+    async move {
+        let Some(runtime) = runtime_site_replication_targets().await? else {
+            return Ok(false);
+        };
+        ensure_site_replication_bucket_setup_with_runtime_for_incarnation(bucket, &runtime, incarnation_id).await?;
+        Ok(true)
+    }
+    .boxed()
+}
 
-    for bucket in buckets {
-        if crate::admin::storage_api::bucket::metadata::BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket.name) {
-            continue;
+fn cleanup_removed_site_replication_bucket<'a>(
+    bucket: &'a str,
+    removed_deployment_ids: &'a HashSet<String>,
+) -> BoxFuture<'a, S3Result<usize>> {
+    Box::pin(async move {
+        let incarnation = metadata_sys::capture_bucket_metadata_incarnation(bucket)
+            .await
+            .map_err(ApiError::from)?;
+        let targets_guard = lock_bucket_targets_metadata(bucket).await;
+        let transaction = metadata_sys::acquire_bucket_metadata_transaction_lock_for_incarnation(bucket, incarnation)
+            .await
+            .map_err(ApiError::from)?;
+        let metadata = metadata_sys::get_config_from_disk(bucket).await.map_err(ApiError::from)?;
+        if metadata.bucket_targets_unreadable()
+            || (!metadata.replication_config_xml.is_empty() && metadata.replication_config.is_none())
+        {
+            return Err(s3_error!(
+                InternalError,
+                "unreadable bucket replication metadata cannot be cleared by decommissioning"
+            ));
         }
-        match cleanup_removed_site_replication_bucket(&bucket.name, removed_deployment_ids).await {
-            Ok(bucket_removed) => {
-                removed = removed.saturating_add(bucket_removed);
-            }
-            Err(err) => {
-                if store
-                    .get_bucket_info(&bucket.name, &BucketOptions::default())
-                    .await
-                    .is_err_and(|error| is_err_bucket_not_found(&error))
-                {
-                    continue;
+        let config = metadata.replication_config;
+        let original_targets = metadata.bucket_target_config.unwrap_or_default();
+        let removed_arns = removed_site_replication_rule_arns(config.as_ref(), removed_deployment_ids);
+        let (mut targets, removed_targets) = prune_removed_site_replication_bucket_targets(
+            original_targets.clone(),
+            bucket,
+            removed_deployment_ids,
+            &removed_arns,
+        );
+        let (updated_config, removed_rules) = match config {
+            Some(config) => prune_removed_site_replication_rules(config, removed_deployment_ids),
+            None => (None, 0),
+        };
+        // A target shared with an operator rule remains operator-owned.
+        if let Some(remaining) = &updated_config {
+            let surviving_arns = remaining.filter_all_replication_target_arns();
+            for target in original_targets.targets.iter() {
+                if surviving_arns.contains(&target.arn) && !targets.targets.iter().any(|kept| kept.arn == target.arn) {
+                    targets.targets.push(target.clone());
                 }
-                warn!(
-                    event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-                    component = LOG_COMPONENT_ADMIN,
-                    subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-                    bucket = %bucket.name,
-                    result = "remove_cleanup_failed",
-                    error = ?err,
-                    "admin site replication state"
-                );
-                return Err(err);
             }
         }
-    }
+        // A shared target's operator resync remains live. Persist cancellation before
+        // either config write so a restart cannot resume a site-only target intent.
+        let surviving_arns = updated_config
+            .as_ref()
+            .map(|config| config.filter_all_replication_target_arns())
+            .unwrap_or_default();
+        let mut canceled_arns = removed_arns;
+        canceled_arns.extend(
+            original_targets
+                .targets
+                .iter()
+                .filter(|original| !targets.targets.iter().any(|remaining| remaining.arn == original.arn))
+                .map(|target| target.arn.clone()),
+        );
+        if let Some(pool) = current_replication_pool_handle() {
+            for arn in canceled_arns.iter().filter(|arn| !surviving_arns.contains(arn)) {
+                pool.cancel_bucket_resync_for_removed_target(bucket, arn)
+                    .await
+                    .map_err(ApiError::from)?;
+            }
+        }
+        if removed_targets > 0 {
+            let data = serde_json::to_vec(&targets).map_err(|_| s3_error!(InternalError, "cannot encode bucket targets"))?;
+            metadata_sys::update_bucket_targets_under_transaction_lock(&transaction, bucket, data)
+                .await
+                .map_err(ApiError::from)?;
+        }
+        if removed_rules > 0 {
+            if let Some(config) = updated_config {
+                let data = serialize(&config).map_err(|_| s3_error!(InternalError, "cannot encode bucket replication rules"))?;
+                metadata_sys::update_under_transaction_lock(&transaction, bucket, BUCKET_REPLICATION_CONFIG, data)
+                    .await
+                    .map_err(ApiError::from)?;
+            } else {
+                metadata_sys::delete_under_transaction_lock(&transaction, bucket, BUCKET_REPLICATION_CONFIG)
+                    .await
+                    .map_err(ApiError::from)?;
+            }
+        }
+        drop(transaction);
+        drop(targets_guard);
+        let removed = removed_targets.saturating_add(removed_rules);
+        if removed > 0 {
+            reload_bucket_metadata_on_peers(bucket, "site_replication_bucket_cleanup", true).await;
+        }
+        // Also dirty an idempotent retry after a previous process persisted configuration.
+        rustfs_scanner::record_scanner_maintenance_change(bucket);
+        Ok(removed)
+    })
+}
 
-    Ok(removed)
+fn cleanup_removed_site_replication_buckets<'a>(removed_deployment_ids: &'a HashSet<String>) -> BoxFuture<'a, S3Result<usize>> {
+    Box::pin(async move {
+        if removed_deployment_ids.is_empty() {
+            return Ok(0);
+        }
+
+        let store = current_object_store_handle()
+            .ok_or_else(|| s3_error!(InternalError, "object store is unavailable during cleanup"))?;
+        let buckets = store.list_bucket(&BucketOptions::default()).await.map_err(ApiError::from)?;
+        let mut removed = 0usize;
+
+        for bucket in buckets {
+            if crate::admin::storage_api::bucket::metadata::BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket.name) {
+                continue;
+            }
+            match cleanup_removed_site_replication_bucket(&bucket.name, removed_deployment_ids).await {
+                Ok(bucket_removed) => {
+                    removed = removed.saturating_add(bucket_removed);
+                }
+                Err(err) => {
+                    if store
+                        .get_bucket_info(&bucket.name, &BucketOptions::default())
+                        .await
+                        .is_err_and(|error| is_err_bucket_not_found(&error))
+                    {
+                        continue;
+                    }
+                    warn!(
+                        event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                        component = LOG_COMPONENT_ADMIN,
+                        subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                        bucket = %bucket.name,
+                        result = "remove_cleanup_failed",
+                        error = ?err,
+                        "admin site replication state"
+                    );
+                    return Err(err);
+                }
+            }
+        }
+
+        Ok(removed)
+    })
 }
 
 pub async fn site_replication_peer_deployment_id_for_endpoint(endpoint: &str) -> Option<String> {
@@ -5431,36 +5523,42 @@ pub async fn site_replication_peer_deployment_id_for_endpoint(endpoint: &str) ->
 /// because nothing else pushes from here until an object is written. Report it in the add
 /// response instead of rejecting the join: an operator may legitimately be opening the
 /// return path afterwards.
-async fn probe_reverse_peer_reachability(state: &SiteReplicationState, local_peer: &PeerInfo) -> SiteReplicationErrorSummary {
-    let mut errors = SiteReplicationErrorSummary::default();
-    let secret_key = match site_replicator_service_account_secret(&state.service_account_access_key).await {
-        Ok(secret) => secret,
-        Err(err) => {
-            errors.push(format!("reverse reachability probe skipped: {err}"));
-            return errors;
-        }
-    };
-
-    for peer in state.peers.values() {
-        if peer.deployment_id == local_peer.deployment_id || same_identity_endpoint(&peer.endpoint, &local_peer.endpoint) {
-            continue;
-        }
-        let connection = match runtime_peer_connection(peer) {
-            Ok(connection) => connection,
+fn probe_reverse_peer_reachability<'a>(
+    state: &'a SiteReplicationState,
+    local_peer: &'a PeerInfo,
+) -> BoxFuture<'a, SiteReplicationErrorSummary> {
+    async move {
+        let mut errors = SiteReplicationErrorSummary::default();
+        let secret_key = match site_replicator_service_account_secret(&state.service_account_access_key).await {
+            Ok(secret) => secret,
             Err(err) => {
-                errors.push(format!("{} is not reachable from this site: {err}", peer.endpoint));
-                continue;
+                errors.push(format!("reverse reachability probe skipped: {err}"));
+                return errors;
             }
         };
-        if let Err(err) = devnull_probe_request(&connection, &state.service_account_access_key)
-            .send(&secret_key, &serde_json::json!({}))
-            .await
-        {
-            errors.push(format!("{} is not reachable from this site: {err}", peer.endpoint));
-        }
-    }
 
-    errors
+        for peer in state.peers.values() {
+            if peer.deployment_id == local_peer.deployment_id || same_identity_endpoint(&peer.endpoint, &local_peer.endpoint) {
+                continue;
+            }
+            let connection = match runtime_peer_connection(peer) {
+                Ok(connection) => connection,
+                Err(err) => {
+                    errors.push(format!("{} is not reachable from this site: {err}", peer.endpoint));
+                    continue;
+                }
+            };
+            if let Err(err) = devnull_probe_request(&connection, &state.service_account_access_key)
+                .send(&secret_key, &serde_json::json!({}))
+                .await
+            {
+                errors.push(format!("{} is not reachable from this site: {err}", peer.endpoint));
+            }
+        }
+
+        errors
+    }
+    .boxed()
 }
 
 /// The probe must target devnull with a method the admin router actually
@@ -5470,170 +5568,172 @@ pub(crate) fn devnull_probe_request<'a>(connection: &'a PeerConnection, access_k
     PeerAdminRequest::post(connection, SITE_REPLICATION_DEVNULL_PATH, access_key)
 }
 
-async fn backfill_existing_buckets_after_add(
-    state: &SiteReplicationState,
-    local_peer: &PeerInfo,
-    bootstrap_token: Option<&str>,
-) -> SiteReplicationErrorSummary {
-    let mut errors = SiteReplicationErrorSummary::default();
-    let Some(store) = current_object_store_handle() else {
-        errors.push("object store not initialized; pre-existing buckets were not backfilled");
-        return errors;
-    };
-    let buckets = match store.list_bucket(&BucketOptions::default()).await {
-        Ok(b) => b,
-        Err(err) => {
-            warn!(
-                event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-                component = LOG_COMPONENT_ADMIN,
-                subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-                result = "backfill_list_buckets_failed",
-                error = ?err,
-                "admin site replication state"
-            );
-            errors.push(format!("list buckets failed: {err}"));
+fn backfill_existing_buckets_after_add<'a>(
+    state: &'a SiteReplicationState,
+    local_peer: &'a PeerInfo,
+    bootstrap_token: Option<&'a str>,
+) -> BoxFuture<'a, SiteReplicationErrorSummary> {
+    Box::pin(async move {
+        let mut errors = SiteReplicationErrorSummary::default();
+        let Some(store) = current_object_store_handle() else {
+            errors.push("object store not initialized; pre-existing buckets were not backfilled");
             return errors;
-        }
-    };
-
-    let resync_id = Uuid::new_v4().to_string();
-    for bucket in &buckets {
-        if crate::admin::storage_api::bucket::metadata::BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket.name) {
-            continue;
-        }
-        let operation_name = bucket.name.clone();
-        let lock_bucket = operation_name.clone();
-        let operation_state = state.clone();
-        let operation_local_peer = local_peer.clone();
-        let operation_resync_id = resync_id.clone();
-        let operation_bootstrap_token = bootstrap_token.map(str::to_owned);
-        let bucket_errors = with_site_replication_bucket_mutation_lock(store.clone(), &lock_bucket, move || async move {
-            let mut errors = SiteReplicationErrorSummary::default();
-            let name = &operation_name;
-
-            if let Err(err) = ensure_site_replication_bucket_versioning(name).await {
-                warn!(
-                    event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-                    component = LOG_COMPONENT_ADMIN,
-                    subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-                    bucket = %name,
-                    result = "backfill_versioning_setup_failed",
-                    error = ?err,
-                    "admin site replication state"
-                );
-                errors.push(format!("{name}: versioning setup failed: {err}"));
-                return errors;
-            }
-            match ensure_site_replication_bucket_setup(name).await {
-                Ok(true) => {}
-                Ok(false) => {
-                    // Runtime targets unavailable: the setup silently no-ops, which would make the
-                    // downstream make-bucket broadcast and resync fail. Record it and skip so the
-                    // operator sees this bucket was not propagated instead of an unqualified success.
-                    warn!(
-                        event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-                        component = LOG_COMPONENT_ADMIN,
-                        subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-                        bucket = %name,
-                        result = "backfill_bucket_setup_skipped",
-                        "admin site replication state"
-                    );
-                    errors.push(format!("{name}: replication setup skipped (site replication runtime unavailable)"));
-                    return errors;
-                }
-                Err(err) => {
-                    warn!(
-                        event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-                        component = LOG_COMPONENT_ADMIN,
-                        subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-                        bucket = %name,
-                        result = "backfill_bucket_setup_failed",
-                        error = ?err,
-                        "admin site replication state"
-                    );
-                    errors.push(format!("{name}: bucket setup failed: {err}"));
-                }
-            }
-            // Broadcast the bucket to peers so they create it too (idempotent on the peer side).
-            // Read the real lock_enabled flag so peers recreate the bucket with the same object-lock
-            // setting — object lock cannot be added after bucket creation.
-            let lock_enabled = match metadata_sys::get(name).await {
-                Ok(bm) => bm.lock_enabled,
-                Err(err) => {
-                    warn!(
-                        event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-                        component = LOG_COMPONENT_ADMIN,
-                        subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-                        bucket = %name,
-                        result = "backfill_bucket_metadata_read_failed",
-                        fallback = "lock_enabled=false",
-                        error = ?err,
-                        "admin site replication state"
-                    );
-                    false
-                }
-            };
-            if let Err(err) =
-                broadcast_site_replication_make_bucket(name, lock_enabled, None, operation_bootstrap_token.as_deref()).await
-            {
-                warn!(
-                    event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-                    component = LOG_COMPONENT_ADMIN,
-                    subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-                    bucket = %name,
-                    result = "backfill_make_bucket_broadcast_failed",
-                    error = ?err,
-                    "admin site replication state"
-                );
-                errors.push(format!("{name}: make-bucket broadcast failed: {err}"));
-            }
-            // Kick a resync toward every remote peer so existing objects travel across.
-            for peer in operation_state.peers.values() {
-                if peer.deployment_id == operation_local_peer.deployment_id
-                    || same_identity_endpoint(&peer.endpoint, &operation_local_peer.endpoint)
-                {
-                    continue;
-                }
-                let manifest = site_bucket_resync_manifest_entry(name, peer, OffsetDateTime::now_utc()).await;
-                let result = if manifest.target_arn.is_empty() {
-                    manifest
-                } else {
-                    start_site_bucket_resync(name, &manifest.target_arn, &operation_resync_id).await
-                };
-                if result.status == "failed" {
-                    warn!(
-                        event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-                        component = LOG_COMPONENT_ADMIN,
-                        subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-                        bucket = %name,
-                        peer = %peer.endpoint,
-                        result = "backfill_resync_kick_failed",
-                        detail = %result.err_detail,
-                        "admin site replication state"
-                    );
-                    errors.push(format!("{name} -> {}: resync kick failed: {}", peer.endpoint, result.err_detail));
-                }
-            }
-            errors
-        })
-        .await;
-        match bucket_errors {
-            Ok(bucket_errors) => errors.extend(bucket_errors),
+        };
+        let buckets = match store.list_bucket(&BucketOptions::default()).await {
+            Ok(b) => b,
             Err(err) => {
                 warn!(
                     event = EVENT_ADMIN_SITE_REPLICATION_STATE,
                     component = LOG_COMPONENT_ADMIN,
                     subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-                    bucket = %lock_bucket,
-                    result = "backfill_bucket_mutation_lock_failed",
+                    result = "backfill_list_buckets_failed",
                     error = ?err,
                     "admin site replication state"
                 );
-                errors.push(format!("{lock_bucket}: bucket mutation lock failed: {err}"));
+                errors.push(format!("list buckets failed: {err}"));
+                return errors;
+            }
+        };
+
+        let resync_id = Uuid::new_v4().to_string();
+        for bucket in &buckets {
+            if crate::admin::storage_api::bucket::metadata::BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket.name) {
+                continue;
+            }
+            let operation_name = bucket.name.clone();
+            let lock_bucket = operation_name.clone();
+            let operation_state = state.clone();
+            let operation_local_peer = local_peer.clone();
+            let operation_resync_id = resync_id.clone();
+            let operation_bootstrap_token = bootstrap_token.map(str::to_owned);
+            let bucket_errors = with_site_replication_bucket_mutation_lock(store.clone(), &lock_bucket, move || async move {
+                let mut errors = SiteReplicationErrorSummary::default();
+                let name = &operation_name;
+
+                if let Err(err) = ensure_site_replication_bucket_versioning(name).await {
+                    warn!(
+                        event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                        component = LOG_COMPONENT_ADMIN,
+                        subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                        bucket = %name,
+                        result = "backfill_versioning_setup_failed",
+                        error = ?err,
+                        "admin site replication state"
+                    );
+                    errors.push(format!("{name}: versioning setup failed: {err}"));
+                    return errors;
+                }
+                match ensure_site_replication_bucket_setup(name).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        // Runtime targets unavailable: the setup silently no-ops, which would make the
+                        // downstream make-bucket broadcast and resync fail. Record it and skip so the
+                        // operator sees this bucket was not propagated instead of an unqualified success.
+                        warn!(
+                            event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                            component = LOG_COMPONENT_ADMIN,
+                            subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                            bucket = %name,
+                            result = "backfill_bucket_setup_skipped",
+                            "admin site replication state"
+                        );
+                        errors.push(format!("{name}: replication setup skipped (site replication runtime unavailable)"));
+                        return errors;
+                    }
+                    Err(err) => {
+                        warn!(
+                            event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                            component = LOG_COMPONENT_ADMIN,
+                            subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                            bucket = %name,
+                            result = "backfill_bucket_setup_failed",
+                            error = ?err,
+                            "admin site replication state"
+                        );
+                        errors.push(format!("{name}: bucket setup failed: {err}"));
+                    }
+                }
+                // Broadcast the bucket to peers so they create it too (idempotent on the peer side).
+                // Read the real lock_enabled flag so peers recreate the bucket with the same object-lock
+                // setting — object lock cannot be added after bucket creation.
+                let lock_enabled = match metadata_sys::get(name).await {
+                    Ok(bm) => bm.lock_enabled,
+                    Err(err) => {
+                        warn!(
+                            event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                            component = LOG_COMPONENT_ADMIN,
+                            subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                            bucket = %name,
+                            result = "backfill_bucket_metadata_read_failed",
+                            fallback = "lock_enabled=false",
+                            error = ?err,
+                            "admin site replication state"
+                        );
+                        false
+                    }
+                };
+                if let Err(err) =
+                    broadcast_site_replication_make_bucket(name, lock_enabled, None, operation_bootstrap_token.as_deref()).await
+                {
+                    warn!(
+                        event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                        component = LOG_COMPONENT_ADMIN,
+                        subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                        bucket = %name,
+                        result = "backfill_make_bucket_broadcast_failed",
+                        error = ?err,
+                        "admin site replication state"
+                    );
+                    errors.push(format!("{name}: make-bucket broadcast failed: {err}"));
+                }
+                // Kick a resync toward every remote peer so existing objects travel across.
+                for peer in operation_state.peers.values() {
+                    if peer.deployment_id == operation_local_peer.deployment_id
+                        || same_identity_endpoint(&peer.endpoint, &operation_local_peer.endpoint)
+                    {
+                        continue;
+                    }
+                    let manifest = site_bucket_resync_manifest_entry(name, peer, OffsetDateTime::now_utc()).await;
+                    let result = if manifest.target_arn.is_empty() {
+                        manifest
+                    } else {
+                        start_site_bucket_resync(name, &manifest.target_arn, &operation_resync_id).await
+                    };
+                    if result.status == "failed" {
+                        warn!(
+                            event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                            component = LOG_COMPONENT_ADMIN,
+                            subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                            bucket = %name,
+                            peer = %peer.endpoint,
+                            result = "backfill_resync_kick_failed",
+                            detail = %result.err_detail,
+                            "admin site replication state"
+                        );
+                        errors.push(format!("{name} -> {}: resync kick failed: {}", peer.endpoint, result.err_detail));
+                    }
+                }
+                errors
+            })
+            .await;
+            match bucket_errors {
+                Ok(bucket_errors) => errors.extend(bucket_errors),
+                Err(err) => {
+                    warn!(
+                        event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                        component = LOG_COMPONENT_ADMIN,
+                        subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                        bucket = %lock_bucket,
+                        result = "backfill_bucket_mutation_lock_failed",
+                        error = ?err,
+                        "admin site replication state"
+                    );
+                    errors.push(format!("{lock_bucket}: bucket mutation lock failed: {err}"));
+                }
             }
         }
-    }
-    errors
+        errors
+    })
 }
 
 async fn refresh_bucket_targets_after_service_account_rotation() {
@@ -5673,113 +5773,125 @@ async fn refresh_bucket_targets_after_service_account_rotation() {
     }
 }
 
-async fn refresh_bucket_targets_after_endpoint_edit(pending_id: &str, service_account_secret_key: &str) -> S3Result<()> {
-    let store = current_object_store_handle()
-        .ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "object store is not initialized".to_string()))?;
-    let buckets = store.list_bucket(&BucketOptions::default()).await.map_err(ApiError::from)?;
+fn refresh_bucket_targets_after_endpoint_edit<'a>(
+    pending_id: &'a str,
+    service_account_secret_key: &'a str,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let store = current_object_store_handle()
+            .ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "object store is not initialized".to_string()))?;
+        let buckets = store.list_bucket(&BucketOptions::default()).await.map_err(ApiError::from)?;
 
-    // Every bucket already rewritten in this pass carries the edited peer's
-    // target. A remove accepted mid-pass must undo all of them, not just the
-    // one in flight: the remove's own cleanup may have already walked past a
-    // bucket this loop wrote afterwards.
-    let mut rewritten = Vec::new();
-    for bucket in buckets {
-        if crate::admin::storage_api::bucket::metadata::BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket.name) {
-            continue;
-        }
-        let expected_incarnation_id = metadata_sys::capture_bucket_metadata_incarnation(&bucket.name)
-            .await
-            .map_err(ApiError::from)?;
-        // Read-only per bucket: the pending refresh is re-read (and re-checked)
-        // every round, and the writes below are bucket metadata, not state.
-        let state = load_site_replication_state().await?;
-        let Some(pending) = pending_endpoint_refresh(&state).filter(|pending| pending.id == pending_id) else {
-            return Err(endpoint_refresh_state_changed());
-        };
-        let target_state = endpoint_refresh_target_state(&state, &pending);
-        let local_peer = current_local_runtime_peer(&target_state);
-        let _targets_guard = lock_bucket_targets_metadata(&bucket.name).await;
-        let replication_config = bucket_replication_config_for_target_refresh(&bucket.name).await?;
-        let written = ensure_site_replication_bucket_targets_with_runtime(
-            &bucket.name,
-            &target_state,
-            &local_peer,
-            replication_config.as_ref(),
-            service_account_secret_key,
-            expected_incarnation_id,
-        )
-        .await?;
-        if written {
-            reload_bucket_metadata_on_peers(&bucket.name, "site_replication_endpoint_refresh", false).await;
-        }
+        // Every bucket already rewritten in this pass carries the edited peer's
+        // target. A remove accepted mid-pass must undo all of them, not just the
+        // one in flight: the remove's own cleanup may have already walked past a
+        // bucket this loop wrote afterwards.
+        let mut rewritten = Vec::new();
+        for bucket in buckets {
+            if crate::admin::storage_api::bucket::metadata::BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket.name) {
+                continue;
+            }
+            let expected_incarnation_id = metadata_sys::capture_bucket_metadata_incarnation(&bucket.name)
+                .await
+                .map_err(ApiError::from)?;
+            // Read-only per bucket: the pending refresh is re-read (and re-checked)
+            // every round, and the writes below are bucket metadata, not state.
+            let state = load_site_replication_state().await?;
+            let Some(pending) = pending_endpoint_refresh(&state).filter(|pending| pending.id == pending_id) else {
+                return Err(endpoint_refresh_state_changed());
+            };
+            let target_state = endpoint_refresh_target_state(&state, &pending);
+            let local_peer = current_local_runtime_peer(&target_state);
+            let _targets_guard = lock_bucket_targets_metadata(&bucket.name).await;
+            let replication_config = bucket_replication_config_for_target_refresh(&bucket.name).await?;
+            let written = ensure_site_replication_bucket_targets_with_runtime(
+                &bucket.name,
+                &target_state,
+                &local_peer,
+                replication_config.as_ref(),
+                service_account_secret_key,
+                expected_incarnation_id,
+            )
+            .await?;
+            if written {
+                reload_bucket_metadata_on_peers(&bucket.name, "site_replication_endpoint_refresh", false).await;
+            }
 
-        rewritten.push(bucket.name.clone());
+            rewritten.push(bucket.name.clone());
 
-        // A remove accepted on another node can clear this journal while the
-        // bucket rewrite is in flight. Re-check after the write: if it removed
-        // the edited peer, undo the stale targets this pass restored, after
-        // releasing the process-local target lock. If it committed the same
-        // edit, the write is equivalent but this driver no longer owns
-        // finalization.
-        let latest = load_site_replication_state().await?;
-        let postwrite = endpoint_refresh_postwrite_state(&latest, pending_id, &pending.peer.deployment_id);
-        drop(_targets_guard);
-        if postwrite == EndpointRefreshPostwriteState::TargetRemoved {
-            let removed = HashSet::from([pending.peer.deployment_id.clone()]);
-            let mut cleanup_error = None;
-            for name in &rewritten {
-                // Attempt every bucket: one failure must not leave the rest
-                // of this pass's stale targets behind.
-                if let Err(err) = cleanup_removed_site_replication_bucket(name, &removed).await {
-                    cleanup_error.get_or_insert(err);
+            // A remove accepted on another node can clear this journal while the
+            // bucket rewrite is in flight. Re-check after the write: if it removed
+            // the edited peer, undo the stale targets this pass restored, after
+            // releasing the process-local target lock. If it committed the same
+            // edit, the write is equivalent but this driver no longer owns
+            // finalization.
+            let latest = load_site_replication_state().await?;
+            let postwrite = endpoint_refresh_postwrite_state(&latest, pending_id, &pending.peer.deployment_id);
+            drop(_targets_guard);
+            if postwrite == EndpointRefreshPostwriteState::TargetRemoved {
+                let removed = HashSet::from([pending.peer.deployment_id.clone()]);
+                let mut cleanup_error = None;
+                for name in &rewritten {
+                    // Attempt every bucket: one failure must not leave the rest
+                    // of this pass's stale targets behind.
+                    if let Err(err) = cleanup_removed_site_replication_bucket(name, &removed).await {
+                        cleanup_error.get_or_insert(err);
+                    }
+                }
+                if let Some(err) = cleanup_error {
+                    return Err(err);
                 }
             }
-            if let Some(err) = cleanup_error {
-                return Err(err);
+            if postwrite != EndpointRefreshPostwriteState::Current {
+                return Err(endpoint_refresh_state_changed());
             }
         }
-        if postwrite != EndpointRefreshPostwriteState::Current {
-            return Err(endpoint_refresh_state_changed());
-        }
-    }
 
-    Ok(())
+        Ok(())
+    })
 }
 
-async fn site_bucket_resync_manifest_entry(bucket: &str, peer: &PeerInfo, now: OffsetDateTime) -> ResyncBucketStatus {
-    let mut entry = ResyncBucketStatus {
-        bucket: bucket.to_string(),
-        status: "pending".to_string(),
-        created_at: Some(now),
-        updated_at: Some(now),
-        ..Default::default()
-    };
-    let _targets_guard = lock_bucket_targets_metadata(bucket).await;
-    // Read what is persisted, not this node's cache: the wiring may have
-    // been written by another node moments ago (`start_site_bucket_resync`
-    // already reads its targets from disk), and an operator resync must see
-    // the same records the drive will use.
-    let (config, targets) = match site_bucket_resync_persisted_wiring(bucket).await {
-        Ok(wiring) => wiring,
-        Err(err) => {
+fn site_bucket_resync_manifest_entry<'a>(
+    bucket: &'a str,
+    peer: &'a PeerInfo,
+    now: OffsetDateTime,
+) -> BoxFuture<'a, ResyncBucketStatus> {
+    async move {
+        let mut entry = ResyncBucketStatus {
+            bucket: bucket.to_string(),
+            status: "pending".to_string(),
+            created_at: Some(now),
+            updated_at: Some(now),
+            ..Default::default()
+        };
+        let _targets_guard = lock_bucket_targets_metadata(bucket).await;
+        // Read what is persisted, not this node's cache: the wiring may have
+        // been written by another node moments ago (`start_site_bucket_resync`
+        // already reads its targets from disk), and an operator resync must see
+        // the same records the drive will use.
+        let (config, targets) = match site_bucket_resync_persisted_wiring(bucket).await {
+            Ok(wiring) => wiring,
+            Err(err) => {
+                entry.status = "failed".to_string();
+                entry.err_detail = summarize_peer_error_detail(&err.to_string());
+                return entry;
+            }
+        };
+        let Some(target) = site_bucket_resync_target_for_peer(bucket, &config, &targets, peer) else {
             entry.status = "failed".to_string();
-            entry.err_detail = summarize_peer_error_detail(&err.to_string());
+            entry.err_detail = "no site replication target found for peer".to_string();
+            return entry;
+        };
+        let (has_arn, existing_object_enabled) = config.has_existing_object_replication(&target.arn);
+        if !has_arn || !existing_object_enabled {
+            entry.status = "failed".to_string();
+            entry.err_detail = "existing object replication is not enabled for the peer target".to_string();
             return entry;
         }
-    };
-    let Some(target) = site_bucket_resync_target_for_peer(bucket, &config, &targets, peer) else {
-        entry.status = "failed".to_string();
-        entry.err_detail = "no site replication target found for peer".to_string();
-        return entry;
-    };
-    let (has_arn, existing_object_enabled) = config.has_existing_object_replication(&target.arn);
-    if !has_arn || !existing_object_enabled {
-        entry.status = "failed".to_string();
-        entry.err_detail = "existing object replication is not enabled for the peer target".to_string();
-        return entry;
+        entry.target_arn = target.arn.clone();
+        entry
     }
-    entry.target_arn = target.arn.clone();
-    entry
+    .boxed()
 }
 
 /// The bucket target a site resync drives for `peer`: the one the derived
@@ -5824,79 +5936,80 @@ async fn site_bucket_resync_persisted_wiring(
     Ok((config, metadata.bucket_target_config.unwrap_or_default()))
 }
 
-async fn start_site_bucket_resync(bucket: &str, target_arn: &str, resync_id: &str) -> ResyncBucketStatus {
-    let mut bucket_status = ResyncBucketStatus {
-        bucket: bucket.to_string(),
-        target_arn: target_arn.to_string(),
-        status: "running".to_string(),
-        ..Default::default()
-    };
-    let Some(pool) = current_replication_pool_handle() else {
-        bucket_status.status = "failed".to_string();
-        bucket_status.err_detail = "replication pool is not initialized".to_string();
-        return bucket_status;
-    };
-    let _targets_guard = lock_bucket_targets_metadata(bucket).await;
-    let transaction_guard = match metadata_sys::acquire_bucket_metadata_transaction_lock(bucket).await {
-        Ok(guard) => guard,
-        Err(_) => {
+fn start_site_bucket_resync<'a>(bucket: &'a str, target_arn: &'a str, resync_id: &'a str) -> BoxFuture<'a, ResyncBucketStatus> {
+    Box::pin(async move {
+        let mut bucket_status = ResyncBucketStatus {
+            bucket: bucket.to_string(),
+            target_arn: target_arn.to_string(),
+            status: "running".to_string(),
+            ..Default::default()
+        };
+        let Some(pool) = current_replication_pool_handle() else {
             bucket_status.status = "failed".to_string();
-            bucket_status.err_detail = "replication target metadata transaction lock is unavailable".to_string();
+            bucket_status.err_detail = "replication pool is not initialized".to_string();
             return bucket_status;
-        }
-    };
+        };
+        let _targets_guard = lock_bucket_targets_metadata(bucket).await;
+        let transaction_guard = match metadata_sys::acquire_bucket_metadata_transaction_lock(bucket).await {
+            Ok(guard) => guard,
+            Err(_) => {
+                bucket_status.status = "failed".to_string();
+                bucket_status.err_detail = "replication target metadata transaction lock is unavailable".to_string();
+                return bucket_status;
+            }
+        };
 
-    let (config, targets) = match site_bucket_resync_persisted_wiring(bucket).await {
-        Ok(wiring) => wiring,
-        Err(err) => {
+        let (config, targets) = match site_bucket_resync_persisted_wiring(bucket).await {
+            Ok(wiring) => wiring,
+            Err(err) => {
+                bucket_status.status = "failed".to_string();
+                bucket_status.err_detail = err.to_string();
+                return bucket_status;
+            }
+        };
+        let Some(target_index) = targets
+            .targets
+            .iter()
+            .position(|target| target.target_type == BucketTargetType::ReplicationService && target.arn == target_arn)
+        else {
             bucket_status.status = "failed".to_string();
-            bucket_status.err_detail = err.to_string();
+            bucket_status.err_detail = "recorded remote target no longer exists".to_string();
             return bucket_status;
-        }
-    };
-    let Some(target_index) = targets
-        .targets
-        .iter()
-        .position(|target| target.target_type == BucketTargetType::ReplicationService && target.arn == target_arn)
-    else {
-        bucket_status.status = "failed".to_string();
-        bucket_status.err_detail = "recorded remote target no longer exists".to_string();
-        return bucket_status;
-    };
+        };
 
-    let existing_reset_id = targets.targets[target_index].reset_id.clone();
-    if !existing_reset_id.is_empty() && existing_reset_id != resync_id {
-        let existing_is_active = pool
-            .get_bucket_resync_status(bucket)
-            .await
-            .ok()
-            .and_then(|status| status.targets_map.get(target_arn).cloned())
-            .is_none_or(|target| target.resync_id != existing_reset_id || site_bucket_resync_is_active(target.resync_status));
-        if existing_is_active {
-            bucket_status.status = "conflict".to_string();
-            bucket_status.err_detail = "target belongs to a different active resync operation".to_string();
-            return bucket_status;
-        }
-    }
-
-    let reset_before = Some(OffsetDateTime::now_utc());
-    let target_arn = {
-        let target = &targets.targets[target_index];
-
-        let (has_arn, existing_object_enabled) = config.has_existing_object_replication(&target.arn);
-        if !has_arn || !existing_object_enabled {
-            bucket_status.status = "failed".to_string();
-            bucket_status.err_detail = "existing object replication is not enabled for the peer target".to_string();
-            return bucket_status;
+        let existing_reset_id = targets.targets[target_index].reset_id.clone();
+        if !existing_reset_id.is_empty() && existing_reset_id != resync_id {
+            let existing_is_active = pool
+                .get_bucket_resync_status(bucket)
+                .await
+                .ok()
+                .and_then(|status| status.targets_map.get(target_arn).cloned())
+                .is_none_or(|target| target.resync_id != existing_reset_id || site_bucket_resync_is_active(target.resync_status));
+            if existing_is_active {
+                bucket_status.status = "conflict".to_string();
+                bucket_status.err_detail = "target belongs to a different active resync operation".to_string();
+                return bucket_status;
+            }
         }
 
-        target.arn.clone()
-    };
+        let reset_before = Some(OffsetDateTime::now_utc());
+        let target_arn = {
+            let target = &targets.targets[target_index];
 
-    let opts = replication::resync_opts(bucket, target_arn.clone(), resync_id, reset_before);
-    let admission_pool = pool.clone();
-    let activation_pool = pool.clone();
-    let _committed_targets = match replication::commit_resync_target(
+            let (has_arn, existing_object_enabled) = config.has_existing_object_replication(&target.arn);
+            if !has_arn || !existing_object_enabled {
+                bucket_status.status = "failed".to_string();
+                bucket_status.err_detail = "existing object replication is not enabled for the peer target".to_string();
+                return bucket_status;
+            }
+
+            target.arn.clone()
+        };
+
+        let opts = replication::resync_opts(bucket, target_arn.clone(), resync_id, reset_before);
+        let admission_pool = pool.clone();
+        let activation_pool = pool.clone();
+        let _committed_targets = match replication::commit_resync_target(
         targets,
         opts,
         move |opts| async move {
@@ -5931,173 +6044,185 @@ async fn start_site_bucket_resync(bucket: &str, target_arn: &str, resync_id: &st
             return bucket_status;
         }
     };
-    bucket_status
+        bucket_status
+    })
 }
 
-async fn cancel_site_bucket_resync(bucket: &str, target_arn: &str, resync_id: &str) -> ResyncBucketStatus {
-    let mut bucket_status = ResyncBucketStatus {
-        bucket: bucket.to_string(),
-        target_arn: target_arn.to_string(),
-        status: "canceled".to_string(),
-        ..Default::default()
-    };
-    let expected_incarnation_id = match metadata_sys::capture_bucket_metadata_incarnation(bucket).await {
-        Ok(incarnation_id) => incarnation_id,
-        Err(err) => {
-            bucket_status.status = "failed".to_string();
-            bucket_status.err_detail = err.to_string();
-            return bucket_status;
-        }
-    };
-    let targets_guard = lock_bucket_targets_metadata(bucket).await;
-
-    let mut targets = match metadata_sys::list_bucket_targets(bucket).await {
-        Ok(targets) => targets,
-        Err(err) => {
-            bucket_status.status = "failed".to_string();
-            bucket_status.err_detail = err.to_string();
-            return bucket_status;
-        }
-    };
-
-    let Some(target) = targets.targets.iter_mut().find(|target| {
-        target.target_type == BucketTargetType::ReplicationService && target.arn == target_arn && target.reset_id == resync_id
-    }) else {
-        bucket_status.status = "failed".to_string();
-        bucket_status.err_detail = "recorded resync target is not in progress".to_string();
-        return bucket_status;
-    };
-
-    let target_arn = target.arn.clone();
-
-    let Some(pool) = current_replication_pool_handle() else {
-        bucket_status.status = "failed".to_string();
-        bucket_status.err_detail = "replication pool is not initialized".to_string();
-        return bucket_status;
-    };
-
-    if let Err(err) = pool
-        .cancel_bucket_resync(replication::resync_opts(bucket, target_arn, resync_id, None))
-        .await
-    {
-        bucket_status.status = "failed".to_string();
-        bucket_status.err_detail = err.to_string();
-        return bucket_status;
-    }
-
-    target.reset_id.clear();
-    target.reset_before_date = None;
-
-    let json_targets = match serde_json::to_vec(&targets) {
-        Ok(json_targets) => json_targets,
-        Err(err) => {
-            bucket_status.status = "failed".to_string();
-            bucket_status.err_detail = err.to_string();
-            return bucket_status;
-        }
-    };
-
-    if let Err(err) =
-        metadata_sys::update_if_incarnation(bucket, BUCKET_TARGETS_FILE, json_targets, expected_incarnation_id).await
-    {
-        bucket_status.status = "failed".to_string();
-        bucket_status.err_detail = err.to_string();
-        return bucket_status;
-    }
-    drop(targets_guard);
-
-    bucket_status
-}
-
-async fn refresh_site_resync_status(mut status: SRResyncOpStatus, peer: &PeerInfo) -> SRResyncOpStatus {
-    for bucket in &mut status.buckets {
-        if bucket.target_arn.is_empty() && matches!(bucket.status.as_str(), "pending" | "running" | "started") {
-            let resolved = site_bucket_resync_manifest_entry(&bucket.bucket, peer, OffsetDateTime::now_utc()).await;
-            if resolved.target_arn.is_empty() {
-                bucket.status = "failed".to_string();
-                bucket.err_detail = resolved.err_detail;
-            } else {
-                bucket.target_arn = resolved.target_arn;
-                bucket.status = "pending".to_string();
+fn cancel_site_bucket_resync<'a>(bucket: &'a str, target_arn: &'a str, resync_id: &'a str) -> BoxFuture<'a, ResyncBucketStatus> {
+    Box::pin(async move {
+        let mut bucket_status = ResyncBucketStatus {
+            bucket: bucket.to_string(),
+            target_arn: target_arn.to_string(),
+            status: "canceled".to_string(),
+            ..Default::default()
+        };
+        let expected_incarnation_id = match metadata_sys::capture_bucket_metadata_incarnation(bucket).await {
+            Ok(incarnation_id) => incarnation_id,
+            Err(err) => {
+                bucket_status.status = "failed".to_string();
+                bucket_status.err_detail = err.to_string();
+                return bucket_status;
             }
+        };
+        let targets_guard = lock_bucket_targets_metadata(bucket).await;
+
+        let mut targets = match metadata_sys::list_bucket_targets(bucket).await {
+            Ok(targets) => targets,
+            Err(err) => {
+                bucket_status.status = "failed".to_string();
+                bucket_status.err_detail = err.to_string();
+                return bucket_status;
+            }
+        };
+
+        let Some(target) = targets.targets.iter_mut().find(|target| {
+            target.target_type == BucketTargetType::ReplicationService && target.arn == target_arn && target.reset_id == resync_id
+        }) else {
+            bucket_status.status = "failed".to_string();
+            bucket_status.err_detail = "recorded resync target is not in progress".to_string();
+            return bucket_status;
+        };
+
+        let target_arn = target.arn.clone();
+
+        let Some(pool) = current_replication_pool_handle() else {
+            bucket_status.status = "failed".to_string();
+            bucket_status.err_detail = "replication pool is not initialized".to_string();
+            return bucket_status;
+        };
+
+        if let Err(err) = pool
+            .cancel_bucket_resync(replication::resync_opts(bucket, target_arn, resync_id, None))
+            .await
+        {
+            bucket_status.status = "failed".to_string();
+            bucket_status.err_detail = err.to_string();
+            return bucket_status;
         }
-    }
-    if let Some(pool) = current_replication_pool_handle() {
+
+        target.reset_id.clear();
+        target.reset_before_date = None;
+
+        let json_targets = match serde_json::to_vec(&targets) {
+            Ok(json_targets) => json_targets,
+            Err(err) => {
+                bucket_status.status = "failed".to_string();
+                bucket_status.err_detail = err.to_string();
+                return bucket_status;
+            }
+        };
+
+        if let Err(err) =
+            metadata_sys::update_if_incarnation(bucket, BUCKET_TARGETS_FILE, json_targets, expected_incarnation_id).await
+        {
+            bucket_status.status = "failed".to_string();
+            bucket_status.err_detail = err.to_string();
+            return bucket_status;
+        }
+        drop(targets_guard);
+
+        bucket_status
+    })
+}
+
+fn refresh_site_resync_status<'a>(mut status: SRResyncOpStatus, peer: &'a PeerInfo) -> BoxFuture<'a, SRResyncOpStatus> {
+    Box::pin(async move {
         for bucket in &mut status.buckets {
-            if bucket.target_arn.is_empty() || bucket.status == "failed" {
-                continue;
-            }
-            match pool.get_bucket_resync_status(&bucket.bucket).await {
-                Ok(live) => match live.targets_map.get(&bucket.target_arn) {
-                    Some(target) if target.resync_id == status.resync_id => {
-                        apply_site_resync_target_status(bucket, target);
-                    }
-                    Some(target) if !target.resync_id.is_empty() && site_bucket_resync_is_active(target.resync_status) => {
-                        bucket.status = "conflict".to_string();
-                        bucket.err_detail = "recorded target belongs to a different resync operation".to_string();
-                        bucket.updated_at = Some(OffsetDateTime::now_utc());
-                    }
-                    Some(target) if !target.resync_id.is_empty() => {
-                        bucket.status = "failed".to_string();
-                        bucket.err_detail = "recorded resync operation was superseded by a terminal bucket resync".to_string();
-                        bucket.updated_at = Some(OffsetDateTime::now_utc());
-                        bucket.completed_at = bucket.updated_at;
-                    }
-                    _ if matches!(bucket.status.as_str(), "pending" | "running" | "started") => {
-                        let previous = bucket.clone();
-                        let mut recovered =
-                            start_site_bucket_resync(&previous.bucket, &previous.target_arn, &status.resync_id).await;
-                        recovered.created_at = previous.created_at;
-                        recovered.started_at = previous.started_at.or(Some(OffsetDateTime::now_utc()));
-                        recovered.updated_at = Some(OffsetDateTime::now_utc());
-                        recovered.generation = status.generation;
-                        recovered.err_detail = summarize_peer_error_detail(&recovered.err_detail);
-                        *bucket = recovered;
-                    }
-                    _ => {}
-                },
-                Err(err) => {
-                    bucket.err_detail = summarize_peer_error_detail(&err.to_string());
-                    bucket.updated_at = Some(OffsetDateTime::now_utc());
+            if bucket.target_arn.is_empty() && matches!(bucket.status.as_str(), "pending" | "running" | "started") {
+                let resolved = site_bucket_resync_manifest_entry(&bucket.bucket, peer, OffsetDateTime::now_utc()).await;
+                if resolved.target_arn.is_empty() {
+                    bucket.status = "failed".to_string();
+                    bucket.err_detail = resolved.err_detail;
+                } else {
+                    bucket.target_arn = resolved.target_arn;
+                    bucket.status = "pending".to_string();
                 }
             }
         }
+        if let Some(pool) = current_replication_pool_handle() {
+            for bucket in &mut status.buckets {
+                if bucket.target_arn.is_empty() || bucket.status == "failed" {
+                    continue;
+                }
+                match pool.get_bucket_resync_status(&bucket.bucket).await {
+                    Ok(live) => match live.targets_map.get(&bucket.target_arn) {
+                        Some(target) if target.resync_id == status.resync_id => {
+                            apply_site_resync_target_status(bucket, target);
+                        }
+                        Some(target) if !target.resync_id.is_empty() && site_bucket_resync_is_active(target.resync_status) => {
+                            bucket.status = "conflict".to_string();
+                            bucket.err_detail = "recorded target belongs to a different resync operation".to_string();
+                            bucket.updated_at = Some(OffsetDateTime::now_utc());
+                        }
+                        Some(target) if !target.resync_id.is_empty() => {
+                            bucket.status = "failed".to_string();
+                            bucket.err_detail =
+                                "recorded resync operation was superseded by a terminal bucket resync".to_string();
+                            bucket.updated_at = Some(OffsetDateTime::now_utc());
+                            bucket.completed_at = bucket.updated_at;
+                        }
+                        _ if matches!(bucket.status.as_str(), "pending" | "running" | "started") => {
+                            let previous = bucket.clone();
+                            let mut recovered =
+                                start_site_bucket_resync(&previous.bucket, &previous.target_arn, &status.resync_id).await;
+                            recovered.created_at = previous.created_at;
+                            recovered.started_at = previous.started_at.or(Some(OffsetDateTime::now_utc()));
+                            recovered.updated_at = Some(OffsetDateTime::now_utc());
+                            recovered.generation = status.generation;
+                            recovered.err_detail = summarize_peer_error_detail(&recovered.err_detail);
+                            *bucket = recovered;
+                        }
+                        _ => {}
+                    },
+                    Err(err) => {
+                        bucket.err_detail = summarize_peer_error_detail(&err.to_string());
+                        bucket.updated_at = Some(OffsetDateTime::now_utc());
+                    }
+                }
+            }
+        }
+        summarize_site_resync_status(&mut status, OffsetDateTime::now_utc());
+        status
+    })
+}
+
+fn persist_site_resync_status<'a>(peer_id: &'a str, status: &'a SRResyncOpStatus) -> BoxFuture<'a, S3Result<()>> {
+    async move {
+        let peer_id = peer_id.to_string();
+        let status = status.clone();
+        update_site_replication_state(move |state| {
+            // The run identity is checked inside the transaction: a cancel or a
+            // newer run that committed while this progress snapshot was being
+            // built must not be overwritten by it.
+            if state
+                .resync_status
+                .get(&peer_id)
+                .is_some_and(|current| current.resync_id != status.resync_id || current.generation != status.generation)
+            {
+                return Err(s3_error!(InvalidRequest, "site replication resync state changed"));
+            }
+            state.resync_status.insert(peer_id, status);
+            Ok(())
+        })
+        .await
     }
-    summarize_site_resync_status(&mut status, OffsetDateTime::now_utc());
-    status
+    .boxed()
 }
 
-async fn persist_site_resync_status(peer_id: &str, status: &SRResyncOpStatus) -> S3Result<()> {
-    let peer_id = peer_id.to_string();
-    let status = status.clone();
-    update_site_replication_state(move |state| {
-        // The run identity is checked inside the transaction: a cancel or a
-        // newer run that committed while this progress snapshot was being
-        // built must not be overwritten by it.
-        if state
-            .resync_status
-            .get(&peer_id)
-            .is_some_and(|current| current.resync_id != status.resync_id || current.generation != status.generation)
-        {
-            return Err(s3_error!(InvalidRequest, "site replication resync state changed"));
-        }
-        state.resync_status.insert(peer_id, status);
-        Ok(())
-    })
-    .await
-}
-
-async fn persist_new_site_resync_status(peer_id: &str, status: &SRResyncOpStatus) -> S3Result<()> {
-    let peer_id = peer_id.to_string();
-    let status = status.clone();
-    update_site_replication_state(move |state| {
-        if state.resync_status.get(&peer_id).is_some_and(site_resync_is_active) {
-            return Err(s3_error!(InvalidRequest, "site replication resync is already active"));
-        }
-        state.resync_status.insert(peer_id, status);
-        Ok(())
-    })
-    .await
+fn persist_new_site_resync_status<'a>(peer_id: &'a str, status: &'a SRResyncOpStatus) -> BoxFuture<'a, S3Result<()>> {
+    async move {
+        let peer_id = peer_id.to_string();
+        let status = status.clone();
+        update_site_replication_state(move |state| {
+            if state.resync_status.get(&peer_id).is_some_and(site_resync_is_active) {
+                return Err(s3_error!(InvalidRequest, "site replication resync is already active"));
+            }
+            state.resync_status.insert(peer_id, status);
+            Ok(())
+        })
+        .await
+    }
+    .boxed()
 }
 
 fn apply_state_edit_req(mut state: SiteReplicationState, body: SRStateEditReq) -> SiteReplicationState {

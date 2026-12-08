@@ -25,6 +25,7 @@
 
 use super::*;
 use crate::app::storage_api::bucket_usecase::contract::list::ListOperations as _;
+use futures::FutureExt as _;
 use rustfs_gateway_types::OpaqueString;
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result};
 
@@ -88,31 +89,42 @@ impl DefaultBucketUsecase {
     #[instrument(level = "trace", skip(self, envelope, input))]
     pub async fn execute_list_objects_v2(
         &self,
-        mut envelope: RequestEnvelope,
+        envelope: RequestEnvelope,
         input: gateway_dto::ListObjectsV2Input,
     ) -> S3Result<gateway_dto::ListObjectsV2Output> {
-        let request = PageRequest {
-            bucket: input.bucket.as_str().to_owned(),
-            params: parse_list_objects_v2_params(
-                input.prefix,
-                input.delimiter,
-                input.max_keys,
-                input.continuation_token.map(|token| token.as_str().to_owned()),
-                input.start_after,
-            )?,
-            fetch_owner: input.fetch_owner.unwrap_or_default(),
-            list_through: true,
-            allow_v1_scan_marker: false,
-        };
-        let page = self.list_objects_page(&mut envelope, &request).await?;
-        list_objects_v2_output(page.info, &request.bucket, request.params, request.fetch_owner, input.encoding_type).map(
-            |output| gateway_dto::ListObjectsV2Output {
-                rustfs_on_demand_migration_list: page
-                    .source_left_out
-                    .then(|| ON_DEMAND_MIGRATION_LIST_LOCAL_ONLY_VALUE.to_owned()),
-                ..output
-            },
-        )
+        self.execute_list_objects_v2_boxed(envelope, input).await
+    }
+
+    fn execute_list_objects_v2_boxed<'a>(
+        &'a self,
+        mut envelope: RequestEnvelope,
+        input: gateway_dto::ListObjectsV2Input,
+    ) -> futures::future::BoxFuture<'a, S3Result<gateway_dto::ListObjectsV2Output>> {
+        async move {
+            let request = PageRequest {
+                bucket: input.bucket.as_str().to_owned(),
+                params: parse_list_objects_v2_params(
+                    input.prefix,
+                    input.delimiter,
+                    input.max_keys,
+                    input.continuation_token.map(|token| token.as_str().to_owned()),
+                    input.start_after,
+                )?,
+                fetch_owner: input.fetch_owner.unwrap_or_default(),
+                list_through: true,
+                allow_v1_scan_marker: false,
+            };
+            let page = self.list_objects_page(&mut envelope, &request).await?;
+            list_objects_v2_output(page.info, &request.bucket, request.params, request.fetch_owner, input.encoding_type).map(
+                |output| gateway_dto::ListObjectsV2Output {
+                    rustfs_on_demand_migration_list: page
+                        .source_left_out
+                        .then(|| ON_DEMAND_MIGRATION_LIST_LOCAL_ONLY_VALUE.to_owned()),
+                    ..output
+                },
+            )
+        }
+        .boxed()
     }
 
     /// One page of ListObjects: the ListObjectsV2 page from `marker`, never merged with a source.
@@ -120,30 +132,41 @@ impl DefaultBucketUsecase {
     /// # Errors
     ///
     /// As [`Self::execute_list_objects_v2`].
-    #[instrument(level = "debug", skip(self, envelope, input))]
-    pub async fn execute_list_objects(
-        &self,
+    pub fn execute_list_objects<'a>(
+        &'a self,
         mut envelope: RequestEnvelope,
         input: gateway_dto::ListObjectsInput,
-    ) -> S3Result<gateway_dto::ListObjectsOutput> {
-        let request = PageRequest {
-            bucket: input.bucket.as_str().to_owned(),
-            params: parse_list_objects_v2_params(input.prefix, input.delimiter, input.max_keys, None, input.marker.clone())?,
-            fetch_owner: false,
-            list_through: false,
-            allow_v1_scan_marker: true,
-        };
-        let page = self.list_objects_page(&mut envelope, &request).await?;
-        // A protected table listing's cursor is sealed; ListObjects exposes a key instead.
-        let cursor_is_a_key = envelope.table_list_access().is_none();
-        list_objects_output(
-            page.info,
-            &request.bucket,
-            request.params,
-            input.marker,
-            cursor_is_a_key,
-            input.encoding_type,
+    ) -> futures::future::BoxFuture<'a, S3Result<gateway_dto::ListObjectsOutput>> {
+        tracing::Instrument::instrument(
+            async move {
+                let request = PageRequest {
+                    bucket: input.bucket.as_str().to_owned(),
+                    params: parse_list_objects_v2_params(
+                        input.prefix,
+                        input.delimiter,
+                        input.max_keys,
+                        None,
+                        input.marker.clone(),
+                    )?,
+                    fetch_owner: false,
+                    list_through: false,
+                    allow_v1_scan_marker: true,
+                };
+                let page = self.list_objects_page(&mut envelope, &request).await?;
+                // A protected table listing's cursor is sealed; ListObjects exposes a key instead.
+                let cursor_is_a_key = envelope.table_list_access().is_none();
+                list_objects_output(
+                    page.info,
+                    &request.bucket,
+                    request.params,
+                    input.marker,
+                    cursor_is_a_key,
+                    input.encoding_type,
+                )
+            },
+            tracing::debug_span!("execute_list_objects"),
         )
+        .boxed()
     }
 
     async fn list_objects_page(&self, envelope: &mut RequestEnvelope, request: &PageRequest) -> S3Result<Page> {

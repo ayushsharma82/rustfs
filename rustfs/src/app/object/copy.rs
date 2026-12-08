@@ -328,8 +328,8 @@ impl DefaultObjectUsecase {
         &self,
         envelope: RequestEnvelope,
         input: CopyObjectWriteInput,
-    ) -> impl std::future::Future<Output = S3Result<CopyObjectWriteOutput>> + Send + Unpin + '_ {
-        Box::pin(self.execute_copy_object_body(envelope, input))
+    ) -> futures::future::BoxFuture<'_, S3Result<CopyObjectWriteOutput>> {
+        self.execute_copy_object_body(envelope, input).boxed()
     }
 
     async fn execute_copy_object_body(

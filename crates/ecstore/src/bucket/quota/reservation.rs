@@ -24,7 +24,7 @@ use crate::storage_api_contracts::list::{AuthoritativeListOperations as _, Stora
 use crate::storage_api_contracts::namespace::NamespaceLocking;
 use crate::storage_api_contracts::{list::ListOperations as _, object::ObjectOperations};
 use crate::store::ECStore;
-use futures::{StreamExt, stream};
+use futures::{FutureExt as _, StreamExt, stream};
 use rustfs_lock::NamespaceLockGuard;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -680,16 +680,9 @@ async fn reserve_sharded(context: QuotaContext, old_size: u64, new_size: u64) ->
         }
 
         if shortfall != 0 {
-            Box::pin(refill_sharded_credit(
-                &data,
-                &mut allocator,
-                &shard,
-                shortfall,
-                shard_created,
-                &shard_guard,
-                &allocator_guard,
-            ))
-            .await?;
+            refill_sharded_credit(&data, &mut allocator, &shard, shortfall, shard_created, &shard_guard, &allocator_guard)
+                .boxed()
+                .await?;
             shard.adopt_grants(&allocator)?;
         }
         if !exclusive && !reaping {

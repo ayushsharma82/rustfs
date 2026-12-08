@@ -8,6 +8,7 @@ use crate::object_api::{
 };
 use crate::storage_api_contracts::object::{HTTPPreconditions, ObjectIO, ObjectOperations};
 use crate::store::ECStore;
+use futures::FutureExt as _;
 use rustfs_rio::{Checksum, HashReader};
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, sync::Arc, time::Duration};
@@ -15,13 +16,9 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 const MARKER: &str = "integrity-migration-job-v1";
 
-pub(super) async fn run(
-    api: &Arc<ECStore>,
-    job: &mut Job,
-    mut etag: String,
-    guard: &rustfs_lock::NamespaceLockGuard,
-) -> Result<()> {
-    without_get_object_body_cache_hook(async {
+pub(super) async fn run(api: &Arc<ECStore>, job: &mut Job, etag: String, guard: &rustfs_lock::NamespaceLockGuard) -> Result<()> {
+    without_get_object_body_cache_hook(async move {
+        let mut etag = etag;
         for index in 0..job.results.len() {
             ensure_running(api, job, guard).await?;
             if !matches!(
@@ -209,6 +206,7 @@ pub(super) async fn run(
         checkpoint(api, job, &etag, guard).await?;
         Ok(())
     })
+    .boxed()
     .await
 }
 

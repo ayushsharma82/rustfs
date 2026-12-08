@@ -905,66 +905,72 @@ impl DefaultBucketUsecase {
         envelope: RequestEnvelope,
         _input: gateway_dto::ListBucketsInput,
     ) -> rustfs_s3_types::S3Result<gateway_dto::ListBucketsOutput> {
-        let Some(store) = self.object_store() else {
-            return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
-        };
+        use futures::FutureExt as _;
 
-        if envelope
-            .credentials()
-            .is_none_or(|credentials| credentials.access_key().is_empty())
-        {
-            return Err(rustfs_s3_types::s3_error!(AccessDenied, "Access Denied"));
-        }
+        async move {
+            let Some(store) = self.object_store() else {
+                return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
+            };
 
-        let iam_authorization = prepare_list_buckets_iam_authorization(&envelope).await?;
-        let bucket_infos = if iam_authorization.is_allowed("", S3Action::ListAllMyBucketsAction).await {
-            store.list_bucket(&BucketOptions::default()).await.map_err(ApiError::from)?
-        } else {
-            log_list_buckets_iam_implicit_deny(&envelope)?;
-            let bucket_infos = store.list_bucket(&BucketOptions::default()).await.map_err(ApiError::from)?;
-            let mut had_buckets = false;
-            let mut visible_bucket_infos = Vec::new();
-            for info in bucket_infos {
-                if managed::BucketMetadata::is_canonical_vector_storage_bucket_id(&info.name) {
-                    continue;
-                }
-                had_buckets = true;
-                if iam_authorization.is_allowed(&info.name, S3Action::ListBucketAction).await
-                    || iam_authorization
-                        .is_allowed(&info.name, S3Action::GetBucketLocationAction)
-                        .await
-                {
-                    visible_bucket_infos.push(info);
-                }
+            if envelope
+                .credentials()
+                .is_none_or(|credentials| credentials.access_key().is_empty())
+            {
+                return Err(rustfs_s3_types::s3_error!(AccessDenied, "Access Denied"));
             }
 
-            if !had_buckets {
-                if !iam_authorization.has_bucket_discovery_potential().await {
+            let iam_authorization = prepare_list_buckets_iam_authorization(&envelope).await?;
+            let bucket_infos = if iam_authorization.is_allowed("", S3Action::ListAllMyBucketsAction).await {
+                store.list_bucket(&BucketOptions::default()).await.map_err(ApiError::from)?
+            } else {
+                log_list_buckets_iam_implicit_deny(&envelope)?;
+                let bucket_infos = store.list_bucket(&BucketOptions::default()).await.map_err(ApiError::from)?;
+                let mut had_buckets = false;
+                let mut visible_bucket_infos = Vec::new();
+                for info in bucket_infos {
+                    if managed::BucketMetadata::is_canonical_vector_storage_bucket_id(&info.name) {
+                        continue;
+                    }
+                    had_buckets = true;
+                    if iam_authorization.is_allowed(&info.name, S3Action::ListBucketAction).await
+                        || iam_authorization
+                            .is_allowed(&info.name, S3Action::GetBucketLocationAction)
+                            .await
+                    {
+                        visible_bucket_infos.push(info);
+                    }
+                }
+
+                if !had_buckets {
+                    if !iam_authorization.has_bucket_discovery_potential().await {
+                        return Err(ApiError::access_denied().into());
+                    }
+                } else if visible_bucket_infos.is_empty() {
                     return Err(ApiError::access_denied().into());
                 }
-            } else if visible_bucket_infos.is_empty() {
-                return Err(ApiError::access_denied().into());
-            }
-            visible_bucket_infos
-        };
+                visible_bucket_infos
+            };
 
-        let buckets = bucket_infos
-            .iter()
-            .filter(|info| !managed::BucketMetadata::is_canonical_vector_storage_bucket_id(&info.name))
-            .map(|info| {
-                Ok(gateway_dto::Bucket {
-                    name: dto_values::stored_bucket_name(&info.name)?,
-                    creation_date: dto_values::timestamp(info.created.unwrap_or(time::OffsetDateTime::UNIX_EPOCH)),
-                    ..Default::default()
+            let buckets = bucket_infos
+                .iter()
+                .filter(|info| !managed::BucketMetadata::is_canonical_vector_storage_bucket_id(&info.name))
+                .map(|info| {
+                    Ok(gateway_dto::Bucket {
+                        name: dto_values::stored_bucket_name(&info.name)?,
+                        creation_date: dto_values::timestamp(info.created.unwrap_or(time::OffsetDateTime::UNIX_EPOCH)),
+                        ..Default::default()
+                    })
                 })
+                .collect::<rustfs_s3_types::S3Result<_>>()?;
+            Ok(gateway_dto::ListBucketsOutput {
+                buckets,
+                owner: dto_values::owner(),
+                continuation_token: None,
+                prefix: None,
             })
-            .collect::<rustfs_s3_types::S3Result<_>>()?;
-        Ok(gateway_dto::ListBucketsOutput {
-            buckets,
-            owner: dto_values::owner(),
-            continuation_token: None,
-            prefix: None,
-        })
+        }
+        .boxed()
+        .await
     }
 }
 

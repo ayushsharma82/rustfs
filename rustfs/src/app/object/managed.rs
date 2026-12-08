@@ -394,7 +394,9 @@ impl DefaultObjectUsecase {
         key: &str,
         guard: Arc<BucketIncarnationFenceGuard>,
     ) -> Result<Arc<ManagedMultipartUpload>, ManagedObjectError> {
-        self.managed_start_multipart_upload(context, key, guard).await
+        async move { self.managed_start_multipart_upload(context, key, guard).await }
+            .boxed()
+            .await
     }
 
     #[cfg(test)]

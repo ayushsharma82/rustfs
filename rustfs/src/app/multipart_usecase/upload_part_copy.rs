@@ -20,6 +20,7 @@ use crate::app::{
     RequestEnvelope,
     object_usecase::{CopySourceCondition, CopySourceDates},
 };
+use futures::FutureExt as _;
 use rustfs_gateway_types::CopySourceValue;
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
 
@@ -143,7 +144,7 @@ impl DefaultMultipartUsecase {
         input: UploadPartCopyWriteInput,
     ) -> S3Result<UploadPartCopyWriteOutput> {
         RequestEnvelope::audit_only_operation(envelope, S3Operation::UploadPartCopy, http::StatusCode::OK, |envelope| {
-            Box::pin(self.execute_upload_part_copy_owned(envelope, input))
+            self.execute_upload_part_copy_owned(envelope, input).boxed()
         })
         .await
     }
@@ -165,8 +166,8 @@ impl DefaultMultipartUsecase {
         &self,
         envelope: RequestEnvelope,
         input: UploadPartCopyWriteInput,
-    ) -> impl std::future::Future<Output = S3Result<UploadPartCopyWriteOutput>> + Send + '_ {
-        Box::pin(self.execute_upload_part_copy_body(envelope, input))
+    ) -> futures::future::BoxFuture<'_, S3Result<UploadPartCopyWriteOutput>> {
+        self.execute_upload_part_copy_body(envelope, input).boxed()
     }
 
     async fn execute_upload_part_copy_body(

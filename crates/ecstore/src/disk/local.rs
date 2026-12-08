@@ -89,7 +89,7 @@ use crate::disk::{
 use crate::erasure::coding::{self, bitrot_verify};
 use crate::runtime::sources as runtime_sources;
 use bytes::Bytes;
-use futures::{StreamExt, TryStreamExt, future::BoxFuture, stream};
+use futures::{FutureExt as _, StreamExt, TryStreamExt, future::BoxFuture, stream};
 use metrics::counter;
 #[cfg(target_os = "linux")]
 use metrics::gauge;
@@ -1598,15 +1598,10 @@ async fn restore_delete_rollback_after_error(
         return error;
     };
 
-    if let Err(restore_err) = Box::pin(restore_delete_rollback_with_namespace_owner(
-        volume,
-        object_dir,
-        xl_path,
-        rollback_dir,
-        publication_root,
-        namespace_owner,
-    ))
-    .await
+    if let Err(restore_err) =
+        restore_delete_rollback_with_namespace_owner(volume, object_dir, xl_path, rollback_dir, publication_root, namespace_owner)
+            .boxed()
+            .await
     {
         warn!(
             volume,
@@ -10233,7 +10228,7 @@ impl LocalDisk {
         namespace_owner: Option<Arc<dyn Send + Sync>>,
     ) -> Result<()> {
         // Keep the full delete state out of the tracing and disk dispatch futures.
-        Box::pin(self.delete_version_inner(
+        self.delete_version_inner(
             volume,
             path,
             fi,
@@ -10242,7 +10237,8 @@ impl LocalDisk {
                 opts,
                 namespace_owner,
             },
-        ))
+        )
+        .boxed()
         .await
     }
 

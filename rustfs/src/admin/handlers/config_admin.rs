@@ -39,6 +39,7 @@ use crate::admin::utils::{
 };
 use crate::error::ApiError;
 use crate::server::ADMIN_PREFIX;
+use futures::FutureExt as _;
 use http::header::CONTENT_TYPE;
 use http::{HeaderMap, HeaderValue};
 use hyper::{Method, StatusCode};
@@ -1064,65 +1065,69 @@ async fn delete_server_config_history(restore_id: &str) -> S3Result<()> {
 }
 
 async fn list_server_config_history(with_data: bool, count: Option<usize>) -> S3Result<Vec<ConfigHistoryEntry>> {
-    let store = object_store()?;
-    let mut continuation_token = None;
-    let mut entries = Vec::new();
+    async move {
+        let store = object_store()?;
+        let mut continuation_token = None;
+        let mut entries = Vec::new();
 
-    loop {
-        let page = store
-            .clone()
-            .list_objects_v2(
-                RUSTFS_META_BUCKET,
-                CONFIG_HISTORY_PREFIX,
-                continuation_token.clone(),
-                None,
-                1000,
-                false,
-                None,
-                false,
-            )
-            .await
-            .map_err(ApiError::from)
-            .map_err(S3Error::from)?;
-
-        for object in page.objects {
-            if object.is_dir {
-                continue;
-            }
-
-            let Some(restore_id) = history_restore_id_from_name(&object.name) else {
-                continue;
-            };
-
-            entries.push(ConfigHistoryEntry {
-                restore_id,
-                create_time: object.mod_time.unwrap_or(OffsetDateTime::UNIX_EPOCH),
-                data: None,
-                data_redacted: None,
-            });
-        }
-
-        if !page.is_truncated {
-            break;
-        }
-
-        continuation_token = page.next_continuation_token;
-        if continuation_token.is_none() {
-            break;
-        }
-    }
-
-    let mut entries = trim_history_entries(entries, count);
-    if with_data {
-        for entry in &mut entries {
-            let persisted = read_admin_config(store.clone(), &history_object_name(&entry.restore_id))
+        loop {
+            let page = store
+                .clone()
+                .list_objects_v2(
+                    RUSTFS_META_BUCKET,
+                    CONFIG_HISTORY_PREFIX,
+                    continuation_token.clone(),
+                    None,
+                    1000,
+                    false,
+                    None,
+                    false,
+                )
                 .await
                 .map_err(ApiError::from)
                 .map_err(S3Error::from)?;
-            entry.set_redacted_data(&persisted)?;
+
+            for object in page.objects {
+                if object.is_dir {
+                    continue;
+                }
+
+                let Some(restore_id) = history_restore_id_from_name(&object.name) else {
+                    continue;
+                };
+
+                entries.push(ConfigHistoryEntry {
+                    restore_id,
+                    create_time: object.mod_time.unwrap_or(OffsetDateTime::UNIX_EPOCH),
+                    data: None,
+                    data_redacted: None,
+                });
+            }
+
+            if !page.is_truncated {
+                break;
+            }
+
+            continuation_token = page.next_continuation_token;
+            if continuation_token.is_none() {
+                break;
+            }
         }
+
+        let mut entries = trim_history_entries(entries, count);
+        if with_data {
+            for entry in &mut entries {
+                let persisted = read_admin_config(store.clone(), &history_object_name(&entry.restore_id))
+                    .await
+                    .map_err(ApiError::from)
+                    .map_err(S3Error::from)?;
+                entry.set_redacted_data(&persisted)?;
+            }
+        }
+        Ok(entries)
     }
-    Ok(entries)
+    .boxed()
+    .await
 }
 
 fn normalize_target(target: &str) -> String {
@@ -1986,55 +1991,63 @@ async fn persist_server_config_transaction(
     config: ServerConfig,
     snapshot: AdminServerConfigSnapshot,
 ) -> S3Result<PersistedConfigTransaction> {
-    snapshot.ensure_lock_held().map_err(ApiError::from).map_err(S3Error::from)?;
-    let previous_config = snapshot.config.clone();
-    let history_restore_id = save_server_config_history_snapshot(&previous_config).await?;
-    if snapshot.is_lock_lost() {
-        cleanup_config_history_snapshot(&history_restore_id).await;
-        return reject_lost_config_transaction(snapshot, "before persistence").await;
-    }
-
-    let save_result = match save_server_config_to_store(&config, &snapshot).await {
-        Ok(result) => result,
-        Err(err) => {
+    async move {
+        snapshot.ensure_lock_held().map_err(ApiError::from).map_err(S3Error::from)?;
+        let previous_config = snapshot.config.clone();
+        let history_restore_id = save_server_config_history_snapshot(&previous_config).await?;
+        if snapshot.is_lock_lost() {
             cleanup_config_history_snapshot(&history_restore_id).await;
-            return Err(err);
+            return reject_lost_config_transaction(snapshot, "before persistence").await;
         }
-    };
-    let persisted = save_result.persisted();
-    let committed_generation = save_result.generation();
-    let history_restore_id = if persisted {
-        Some(history_restore_id)
-    } else {
-        cleanup_config_history_snapshot(&history_restore_id).await;
-        None
-    };
-    drop(snapshot);
-    Ok(PersistedConfigTransaction {
-        previous_config,
-        history_restore_id,
-        persisted,
-        committed_generation,
-    })
+
+        let save_result = match save_server_config_to_store(&config, &snapshot).await {
+            Ok(result) => result,
+            Err(err) => {
+                cleanup_config_history_snapshot(&history_restore_id).await;
+                return Err(err);
+            }
+        };
+        let persisted = save_result.persisted();
+        let committed_generation = save_result.generation();
+        let history_restore_id = if persisted {
+            Some(history_restore_id)
+        } else {
+            cleanup_config_history_snapshot(&history_restore_id).await;
+            None
+        };
+        drop(snapshot);
+        Ok(PersistedConfigTransaction {
+            previous_config,
+            history_restore_id,
+            persisted,
+            committed_generation,
+        })
+    }
+    .boxed()
+    .await
 }
 
 async fn reconcile_committed_config(sub_system: Option<String>, persisted: bool) -> S3Result<bool> {
-    let mut errors = Vec::new();
-    let publication_result = match sub_system.as_deref() {
-        Some(sub_system) => publish_latest_runtime_config_snapshot(sub_system).await,
-        None => reload_runtime_config_snapshot().await,
-    };
-    if let Err(err) = publication_result {
-        warn!(error = %err, "Failed to publish the latest durable server config");
-        errors.push("local config snapshot".to_string());
-    }
+    async move {
+        let mut errors = Vec::new();
+        let publication_result = match sub_system.as_deref() {
+            Some(sub_system) => publish_latest_runtime_config_snapshot(sub_system).await,
+            None => reload_runtime_config_snapshot().await,
+        };
+        if let Err(err) = publication_result {
+            warn!(error = %err, "Failed to publish the latest durable server config");
+            errors.push("local config snapshot".to_string());
+        }
 
-    if sub_system.is_none() {
-        reconcile_full_config(persisted, errors).await?;
-        return Ok(false);
-    }
+        if sub_system.is_none() {
+            reconcile_full_config(persisted, errors).await?;
+            return Ok(false);
+        }
 
-    reconcile_targeted_config(sub_system, persisted, errors).await
+        reconcile_targeted_config(sub_system, persisted, errors).await
+    }
+    .boxed()
+    .await
 }
 
 async fn commit_server_config_transaction(
@@ -2042,12 +2055,16 @@ async fn commit_server_config_transaction(
     snapshot: AdminServerConfigSnapshot,
     sub_system: Option<String>,
 ) -> S3Result<bool> {
-    let transaction = persist_server_config_transaction(config, snapshot).await?;
-    let result = reconcile_committed_config(sub_system, transaction.persisted).await;
-    match (result, transaction.history_restore_id.as_deref()) {
-        (Err(err), Some(restore_id)) => Err(s3_error!(InternalError, "{}; recovery snapshot restoreId={}", err, restore_id)),
-        (result, _) => result,
+    async move {
+        let transaction = persist_server_config_transaction(config, snapshot).await?;
+        let result = reconcile_committed_config(sub_system, transaction.persisted).await;
+        match (result, transaction.history_restore_id.as_deref()) {
+            (Err(err), Some(restore_id)) => Err(s3_error!(InternalError, "{}; recovery snapshot restoreId={}", err, restore_id)),
+            (result, _) => result,
+        }
     }
+    .boxed()
+    .await
 }
 
 pub struct GetConfigKVHandler {}

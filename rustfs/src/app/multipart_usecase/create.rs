@@ -21,6 +21,7 @@ use crate::app::storage_api::multipart_usecase::{
     DEFAULT_EC_BLOCK_SIZE, EC_BLOCK_SIZE_HINT_INTERNAL_SUFFIX, EC_BLOCK_SIZE_HINT_METADATA_KEY, EC_BLOCK_SIZE_HINT_REASON_HEADER,
     EC_BLOCK_SIZE_HINT_STATUS_HEADER, EC_BLOCK_SIZE_RESPONSE_HEADER, EcBlockSizeHintOutcome, resolve_ec_block_size_hint,
 };
+use futures::FutureExt as _;
 use http::{HeaderMap, HeaderName, HeaderValue};
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
 
@@ -140,19 +141,43 @@ fn append_ec_block_size_response_headers(
 }
 
 impl DefaultMultipartUsecase {
-    #[instrument(level = "debug", skip(self, envelope, input, query_version_id))]
-    #[hotpath::measure(impl_type = "MultipartUsecase")]
-    pub(crate) async fn execute_create_multipart_upload(
-        &self,
+    pub(crate) fn execute_create_multipart_upload<'a>(
+        &'a self,
         envelope: RequestEnvelope,
         input: CreateMultipartUploadFields,
         query_version_id: Option<String>,
-    ) -> S3Result<CreateMultipartUploadResult> {
-        self.create_multipart_with_origin(envelope, input, query_version_id, MultipartOrigin::Request)
-            .await
+    ) -> futures::future::BoxFuture<'a, S3Result<CreateMultipartUploadResult>> {
+        #[hotpath::measure(impl_type = "MultipartUsecase")]
+        async fn execute_create_multipart_upload(
+            usecase: &DefaultMultipartUsecase,
+            envelope: RequestEnvelope,
+            input: CreateMultipartUploadFields,
+            query_version_id: Option<String>,
+        ) -> S3Result<CreateMultipartUploadResult> {
+            usecase
+                .create_multipart_with_origin_inner(envelope, input, query_version_id, MultipartOrigin::Request)
+                .await
+        }
+
+        tracing::Instrument::instrument(
+            async move { execute_create_multipart_upload(self, envelope, input, query_version_id).await },
+            tracing::debug_span!("execute_create_multipart_upload"),
+        )
+        .boxed()
     }
 
-    pub(crate) async fn create_multipart_with_origin(
+    pub(crate) fn create_multipart_with_origin<'a>(
+        &'a self,
+        envelope: RequestEnvelope,
+        input: CreateMultipartUploadFields,
+        query_version_id: Option<String>,
+        origin: MultipartOrigin,
+    ) -> futures::future::BoxFuture<'a, S3Result<CreateMultipartUploadResult>> {
+        self.create_multipart_with_origin_inner(envelope, input, query_version_id, origin)
+            .boxed()
+    }
+
+    async fn create_multipart_with_origin_inner(
         &self,
         envelope: RequestEnvelope,
         input: CreateMultipartUploadFields,

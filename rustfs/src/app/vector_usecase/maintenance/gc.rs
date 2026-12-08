@@ -12,6 +12,7 @@ use crate::app::storage_api::managed::HealOpts;
 use crate::app::storage_api::object_usecase::{ECStore, StorageObjectOptions};
 use crate::app::storage_api::vector_usecase::{OperationHelper, StorageError};
 use crate::table_catalog::*;
+use futures::FutureExt as _;
 use parking_lot::Mutex;
 use std::collections::BTreeSet;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -576,6 +577,7 @@ impl MaintenanceExecutor {
         let owner = VectorMaintenanceRecoveryOwner::new(work.lease());
         let result = self
             .recover_native_attempt(catalog.clone(), &work, &control, &owner, &resources)
+            .boxed()
             .await;
         if result.is_err()
             && let Ok(guard) = catalog.begin_vector_maintenance_dispatch(work.lease()).await

@@ -4259,9 +4259,9 @@ fn pending_endpoint_refresh_allows_removing_every_unacked_peer() {
 #[test]
 fn an_interrupted_endpoint_refresh_undoes_every_bucket_it_rewrote() {
     let body = include_str!("site_replication.rs")
-        .split("async fn refresh_bucket_targets_after_endpoint_edit")
+        .split("fn refresh_bucket_targets_after_endpoint_edit")
         .nth(1)
-        .and_then(|rest| rest.split("async fn site_bucket_resync_manifest_entry").next())
+        .and_then(|rest| rest.split("fn site_bucket_resync_manifest_entry").next())
         .expect("refresh body");
 
     assert!(body.contains("rewritten.push(bucket.name.clone());"));
