@@ -21,7 +21,7 @@ use crate::app::object::{BodyChunks, upload_frame_reader};
 use crate::app::storage_api::multipart_usecase::access::AuthorizationRequest;
 use crate::app::storage_api::multipart_usecase::contract::multipart::MultipartInfo;
 use crate::app::storage_api::multipart_usecase::contract::multipart::MultipartOwner;
-use futures::FutureExt as _;
+use futures::{FutureExt as _, future::BoxFuture};
 use http_body::Body as _;
 use rustfs_gateway_stream::Body;
 use rustfs_gateway_types::{RecordedUpload, resolve_upload_async};
@@ -43,26 +43,38 @@ impl RecordedUpload for PartUpload {
     }
 }
 
-async fn lookup_part_upload(store: &ECStore, bucket: &str, key: &str, id: &str, opts: &ObjectOptions) -> S3Result<MultipartInfo> {
-    let result = store.get_multipart_info(bucket, key, id, opts).await;
-    result.map_err(multipart_upload_api_error)
+fn lookup_part_upload<'a>(
+    store: &'a ECStore,
+    bucket: &'a str,
+    key: &'a str,
+    id: &'a str,
+    opts: &'a ObjectOptions,
+) -> BoxFuture<'a, S3Result<MultipartInfo>> {
+    async move {
+        let result = store.get_multipart_info(bucket, key, id, opts).await;
+        result.map_err(multipart_upload_api_error)
+    }
+    .boxed()
 }
 
-pub(super) async fn lookup_recorded_part_upload(
-    store: &ECStore,
-    bucket: &str,
-    key: &str,
-    id: &str,
-    opts: &ObjectOptions,
-) -> S3Result<Option<PartUpload>> {
-    let result = store.lookup_multipart_part_binding(bucket, key, id, opts).await;
-    #[cfg(test)]
-    let result = tests::observe_lookup(result);
-    match result.map_err(multipart_upload_api_error) {
-        Ok((info, owner)) => Ok(owner.map(|owner| PartUpload { owner, info })),
-        Err(error) if error.code() == &S3ErrorCode::NoSuchUpload => Ok(None),
-        Err(error) => Err(error),
+pub(super) fn lookup_recorded_part_upload<'a>(
+    store: &'a ECStore,
+    bucket: &'a str,
+    key: &'a str,
+    id: &'a str,
+    opts: &'a ObjectOptions,
+) -> BoxFuture<'a, S3Result<Option<PartUpload>>> {
+    async move {
+        let result = store.lookup_multipart_part_binding(bucket, key, id, opts).await;
+        #[cfg(test)]
+        let result = tests::observe_lookup(result);
+        match result.map_err(multipart_upload_api_error) {
+            Ok((info, owner)) => Ok(owner.map(|owner| PartUpload { owner, info })),
+            Err(error) if error.code() == &S3ErrorCode::NoSuchUpload => Ok(None),
+            Err(error) => Err(error),
+        }
     }
+    .boxed()
 }
 
 enum UploadPartChecksumStage<'a> {
@@ -180,35 +192,47 @@ fn normalize_presigned_part_checksums(req: &mut RequestEnvelope, input: &mut Upl
 
 impl DefaultMultipartUsecase {
     /// Records the gateway audit. The protocol client records its own projected response.
-    pub(crate) async fn execute_upload_part_with_audit(
-        &self,
+    pub(crate) fn execute_upload_part_with_audit<'a>(
+        &'a self,
         envelope: RequestEnvelope,
         input: UploadPartWriteInput,
-    ) -> S3Result<UploadPartWriteOutput> {
+    ) -> BoxFuture<'a, S3Result<UploadPartWriteOutput>> {
         RequestEnvelope::audit_only_operation(envelope, S3Operation::UploadPart, http::StatusCode::OK, |envelope| {
             self.execute_upload_part_owned(envelope, input)
         })
-        .await
+        .boxed()
     }
 
-    #[instrument(name = "execute_upload_part", level = "debug", skip(self, req, input))]
-    #[hotpath::measure(impl_type = "MultipartUsecase")]
-    pub(crate) async fn execute_upload_part_owned(
-        &self,
+    pub(crate) fn execute_upload_part_owned<'a>(
+        &'a self,
         req: RequestEnvelope,
         input: UploadPartWriteInput,
-    ) -> S3Result<UploadPartWriteOutput> {
-        self.execute_upload_part_with_origin(req, input, MultipartOrigin::Request)
-            .await
-            .map(|(output, _)| output)
+    ) -> BoxFuture<'a, S3Result<UploadPartWriteOutput>> {
+        #[hotpath::measure(impl_type = "MultipartUsecase")]
+        async fn execute_upload_part_owned(
+            usecase: &DefaultMultipartUsecase,
+            req: RequestEnvelope,
+            input: UploadPartWriteInput,
+        ) -> S3Result<UploadPartWriteOutput> {
+            usecase
+                .execute_upload_part_with_origin(req, input, MultipartOrigin::Request)
+                .await
+                .map(|(output, _)| output)
+        }
+
+        tracing::Instrument::instrument(
+            async move { execute_upload_part_owned(self, req, input).await },
+            tracing::debug_span!("execute_upload_part"),
+        )
+        .boxed()
     }
 
-    pub(crate) async fn execute_upload_part_with_origin(
-        &self,
+    pub(crate) fn execute_upload_part_with_origin<'a>(
+        &'a self,
         req: RequestEnvelope,
         input: UploadPartWriteInput,
         mut origin: MultipartOrigin,
-    ) -> S3Result<(UploadPartWriteOutput, CompletePart)> {
+    ) -> BoxFuture<'a, S3Result<(UploadPartWriteOutput, CompletePart)>> {
         if origin.is_managed() {
             let owner = self.clone();
             return run_owned_mutation(async move {
@@ -219,9 +243,9 @@ impl DefaultMultipartUsecase {
                 }
                 result
             })
-            .await;
+            .boxed();
         }
-        self.execute_upload_part_with_origin_inner(req, input, origin).await
+        self.execute_upload_part_with_origin_inner(req, input, origin)
     }
 
     fn execute_upload_part_with_origin_inner<'a>(
@@ -229,7 +253,7 @@ impl DefaultMultipartUsecase {
         mut req: RequestEnvelope,
         mut input: UploadPartWriteInput,
         origin: MultipartOrigin,
-    ) -> futures::future::BoxFuture<'a, S3Result<(UploadPartWriteOutput, CompletePart)>> {
+    ) -> BoxFuture<'a, S3Result<(UploadPartWriteOutput, CompletePart)>> {
         async move {
             if origin.is_managed() {
                 req.headers_mut().clear();

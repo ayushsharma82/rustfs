@@ -3326,15 +3326,20 @@ where
         // A delete keeps the marker until the bucket is physically gone.
         if clear_marker {
             object_store
-                .update_bucket_metadata_config_validated(bucket, crate::table_catalog::TABLE_BUCKET_MARKER_CONFIG, Vec::new(), || {
-                    if crate::table_catalog::TableCommitPublication::holds_table_bucket(publication, bucket) {
-                        Ok(())
-                    } else {
-                        Err(crate::admin::storage_api::error::StorageError::other(
-                            "table bucket publication fence was lost",
-                        ))
-                    }
-                })
+                .update_bucket_metadata_config_validated(
+                    bucket,
+                    crate::table_catalog::TABLE_BUCKET_MARKER_CONFIG,
+                    Vec::new(),
+                    || {
+                        if crate::table_catalog::TableCommitPublication::holds_table_bucket(publication, bucket) {
+                            Ok(())
+                        } else {
+                            Err(crate::admin::storage_api::error::StorageError::other(
+                                "table bucket publication fence was lost",
+                            ))
+                        }
+                    },
+                )
                 .await
                 .map_err(|err| ApiError::other(format!("failed to disable table bucket: {err}")))?;
         }

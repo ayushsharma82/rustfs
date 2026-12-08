@@ -42,6 +42,8 @@ pub(crate) struct HeadObjectOutputFacts {
     pub(crate) etag: Option<ResponseEtag>,
 }
 
+type ReplicationHeadProxyResult = Result<Option<(HeadObjectOutputFacts, Option<i32>)>, ReplicationProxyBlocked>;
+
 /// Stored spellings may be weak, empty, or unencodable as an HTTP header.
 /// Neither normalization nor header validation may erase that fact before the response edge.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,30 +125,33 @@ fn tagging_directive_is_access(headers: &http::HeaderMap) -> bool {
         .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"ACCESS"))
 }
 
-async fn maybe_insert_head_tag_count_header(
-    req: &RequestEnvelope,
-    headers: &mut HeaderMap,
+fn maybe_insert_head_tag_count_header<'a>(
+    req: &'a RequestEnvelope,
+    headers: &'a mut HeaderMap,
     tag_count: usize,
     has_version_id: bool,
     replication_check: bool,
-) -> S3Result<bool> {
-    if tag_count == 0 {
-        return Ok(false);
+) -> futures::future::BoxFuture<'a, S3Result<bool>> {
+    async move {
+        if tag_count == 0 {
+            return Ok(false);
+        }
+        let tagging_action = if has_version_id {
+            S3Action::GetObjectVersionTaggingAction
+        } else {
+            S3Action::GetObjectTaggingAction
+        };
+        if !(replication_check || object_metadata_action_allowed(req, tagging_action).await?) {
+            return Ok(false);
+        }
+        if let Ok(header_value) = tag_count.to_string().parse::<HeaderValue>() {
+            headers.insert(http::HeaderName::from_static(AMZ_TAG_COUNT), header_value);
+        } else {
+            warn!("Failed to parse x-amz-tagging-count header; skipping");
+        }
+        Ok(true)
     }
-    let tagging_action = if has_version_id {
-        S3Action::GetObjectVersionTaggingAction
-    } else {
-        S3Action::GetObjectTaggingAction
-    };
-    if !(replication_check || object_metadata_action_allowed(req, tagging_action).await?) {
-        return Ok(false);
-    }
-    if let Ok(header_value) = tag_count.to_string().parse::<HeaderValue>() {
-        headers.insert(http::HeaderName::from_static(AMZ_TAG_COUNT), header_value);
-    } else {
-        warn!("Failed to parse x-amz-tagging-count header; skipping");
-    }
-    Ok(true)
+    .boxed()
 }
 
 /// Source HEAD seam for the on-demand migration passthrough: production goes
@@ -279,118 +284,127 @@ impl DefaultObjectUsecase {
     /// only after the local lookup and the replication proxy both missed.
     /// `None` means the runtime does not intervene and the caller keeps its
     /// original 404. The source answer is never written back or queued.
-    async fn on_demand_migration_head(
-        req: &RequestEnvelope,
-        store: &ECStore,
-        bucket: &str,
-        key: &str,
-        opts: &ObjectOptions,
+    fn on_demand_migration_head<'a>(
+        req: &'a RequestEnvelope,
+        store: &'a ECStore,
+        bucket: &'a str,
+        key: &'a str,
+        opts: &'a ObjectOptions,
         miss: OdmLocalMiss,
-    ) -> Option<S3Result<HeadObjectOutputFacts>> {
-        if !odm_request_may_consult_source(opts) {
-            return None;
+    ) -> futures::future::BoxFuture<'a, Option<S3Result<HeadObjectOutputFacts>>> {
+        async move {
+            if !odm_request_may_consult_source(opts) {
+                return None;
+            }
+            let sys = OnDemandMigrationSys::get();
+            if !sys.is_module_enabled() {
+                return None;
+            }
+            let state = sys.state(bucket).filter(|state| state.matches_prefix(key))?;
+            let policy = &state.config().policy;
+            if !odm_policy_admits_miss(policy, miss) {
+                return None;
+            }
+            if policy.head == HeadPolicy::LocalOnly {
+                state.stats().record_request(OdmOp::Head, OdmOutcome::Filtered);
+                return None;
+            }
+            let expected_incarnation = match odm_read_generation(req, bucket) {
+                Ok(Some(incarnation)) => incarnation,
+                Ok(None) => return None,
+                Err(err) => return Some(Err(err)),
+            };
+            match store.bucket_incarnation_id(bucket).await {
+                Ok(current) if current == expected_incarnation => {}
+                Ok(_) => return None,
+                Err(err) => return Some(Err(ApiError::from(err).into())),
+            }
+            if !sys.is_module_enabled() {
+                return None;
+            }
+            let lookup = state.filter_incarnation(expected_incarnation)?.resolve_key(key)?;
+            match odm_head_verdict(lookup, miss) {
+                OdmHeadVerdict::Ignore => None,
+                OdmHeadVerdict::Fail(err) => Some(Err(err)),
+                OdmHeadVerdict::Consult { state, client } => Some(odm_head_from_source(&state, client.as_ref(), key).await),
+            }
         }
-        let sys = OnDemandMigrationSys::get();
-        if !sys.is_module_enabled() {
-            return None;
-        }
-        let state = sys.state(bucket).filter(|state| state.matches_prefix(key))?;
-        let policy = &state.config().policy;
-        if !odm_policy_admits_miss(policy, miss) {
-            return None;
-        }
-        if policy.head == HeadPolicy::LocalOnly {
-            state.stats().record_request(OdmOp::Head, OdmOutcome::Filtered);
-            return None;
-        }
-        let expected_incarnation = match odm_read_generation(req, bucket) {
-            Ok(Some(incarnation)) => incarnation,
-            Ok(None) => return None,
-            Err(err) => return Some(Err(err)),
-        };
-        match store.bucket_incarnation_id(bucket).await {
-            Ok(current) if current == expected_incarnation => {}
-            Ok(_) => return None,
-            Err(err) => return Some(Err(ApiError::from(err).into())),
-        }
-        if !sys.is_module_enabled() {
-            return None;
-        }
-        let lookup = state.filter_incarnation(expected_incarnation)?.resolve_key(key)?;
-        match odm_head_verdict(lookup, miss) {
-            OdmHeadVerdict::Ignore => None,
-            OdmHeadVerdict::Fail(err) => Some(Err(err)),
-            OdmHeadVerdict::Consult { state, client } => Some(odm_head_from_source(&state, client.as_ref(), key).await),
-        }
+        .boxed()
     }
 
-    async fn finish_on_demand_migration_head(
-        req: &mut RequestEnvelope,
-        bucket: &str,
+    fn finish_on_demand_migration_head<'a>(
+        req: &'a mut RequestEnvelope,
+        bucket: &'a str,
         helper: OperationHelper,
         output: S3Result<HeadObjectOutputFacts>,
-    ) -> S3Result<Answered<HeadObjectOutputFacts>> {
-        let output = match output {
-            Ok(output) => output,
-            Err(error) => return finish_object_read_error(req, helper, error).await,
-        };
-        let mut response = read_answer(bucket, req.method(), req.headers(), output).await;
-        mark_on_demand_migration_response(&mut response.headers);
-        let result = Ok(response);
-        complete_read(helper, &result);
-        result
+    ) -> futures::future::BoxFuture<'a, S3Result<Answered<HeadObjectOutputFacts>>> {
+        async move {
+            let output = match output {
+                Ok(output) => output,
+                Err(error) => return finish_object_read_error(req, helper, error).await,
+            };
+            let mut response = read_answer(bucket, req.method(), req.headers(), output).await;
+            mark_on_demand_migration_response(&mut response.headers);
+            let result = Ok(response);
+            complete_read(helper, &result);
+            result
+        }
+        .boxed()
     }
 
     /// Serve a HEAD whose local lookup failed with not-found by proxying to
     /// the bucket's replication targets (MinIO `proxyHeadToRepTarget`).
-    async fn proxy_head_object_to_replication_targets(
-        store: &ECStore,
-        req: &RequestEnvelope,
-        bucket: &str,
-        key: &str,
-        opts: &ObjectOptions,
+    fn proxy_head_object_to_replication_targets<'a>(
+        store: &'a ECStore,
+        req: &'a RequestEnvelope,
+        bucket: &'a str,
+        key: &'a str,
+        opts: &'a ObjectOptions,
         part_number: Option<i32>,
-    ) -> Result<Option<(HeadObjectOutputFacts, Option<i32>)>, ReplicationProxyBlocked> {
-        let targets = replication_proxy_targets_for_miss(store, bucket, key, opts).await?;
-        if targets.is_empty() {
-            return Ok(None);
-        }
-        let extra_headers = Self::proxy_read_passthrough_headers(req.headers());
-        let range = req
-            .headers()
-            .get(http::header::RANGE)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
+    ) -> futures::future::BoxFuture<'a, ReplicationHeadProxyResult> {
+        async move {
+            let targets = replication_proxy_targets_for_miss(store, bucket, key, opts).await?;
+            if targets.is_empty() {
+                return Ok(None);
+            }
+            let extra_headers = Self::proxy_read_passthrough_headers(req.headers());
+            let range = req
+                .headers()
+                .get(http::header::RANGE)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
 
-        for target in targets {
-            match target
-                .head_object_for_proxy(
-                    &target.bucket,
-                    key,
-                    opts.version_id.clone(),
-                    range.clone(),
-                    part_number,
-                    extra_headers.clone(),
-                )
-                .await
-            {
-                Ok(remote) => {
-                    // MinIO-aligned accounting: one total per proxy attempt,
-                    // one failed when no target served it.
-                    record_replication_proxy(bucket, "HeadObject", false).await;
-                    let remote_tag_count = remote.tag_count;
-                    return Ok(Some((Self::proxy_sdk_head_output(remote), remote_tag_count)));
-                }
-                Err(err) if Self::proxy_sdk_error_is_not_found(&err) => {
-                    debug!(bucket, key, arn = %target.arn, "read proxy: target does not have the object");
-                }
-                Err(err) => {
-                    warn!(bucket, key, arn = %target.arn, error = %err, "read proxy: HEAD against replication target failed");
+            for target in targets {
+                match target
+                    .head_object_for_proxy(
+                        &target.bucket,
+                        key,
+                        opts.version_id.clone(),
+                        range.clone(),
+                        part_number,
+                        extra_headers.clone(),
+                    )
+                    .await
+                {
+                    Ok(remote) => {
+                        // MinIO-aligned accounting: one total per proxy attempt,
+                        // one failed when no target served it.
+                        record_replication_proxy(bucket, "HeadObject", false).await;
+                        let remote_tag_count = remote.tag_count;
+                        return Ok(Some((Self::proxy_sdk_head_output(remote), remote_tag_count)));
+                    }
+                    Err(err) if Self::proxy_sdk_error_is_not_found(&err) => {
+                        debug!(bucket, key, arn = %target.arn, "read proxy: target does not have the object");
+                    }
+                    Err(err) => {
+                        warn!(bucket, key, arn = %target.arn, error = %err, "read proxy: HEAD against replication target failed");
+                    }
                 }
             }
+            record_replication_proxy(bucket, "HeadObject", true).await;
+            Ok(None)
         }
-        record_replication_proxy(bucket, "HeadObject", true).await;
-        Ok(None)
+        .boxed()
     }
 
     /// Translate a proxied SDK HEAD response into the owned output.
@@ -444,39 +458,43 @@ impl DefaultObjectUsecase {
         }
     }
 
-    async fn serve_veeam_sosapi_head(
-        &self,
-        req: &RequestEnvelope,
-        bucket: &str,
-        store: &Arc<ECStore>,
+    fn serve_veeam_sosapi_head<'a>(
+        &'a self,
+        req: &'a RequestEnvelope,
+        bucket: &'a str,
+        store: &'a Arc<ECStore>,
         kind: veeam_sosapi::SosapiKind,
         part_number: Option<usize>,
-        range: Option<&HTTPRangeSpec>,
-    ) -> S3Result<Answered<HeadObjectOutputFacts>> {
-        let representation = veeam_sosapi::read_representation(store, bucket, kind, req.headers(), part_number, range).await?;
-        let content_type = veeam_sosapi::CONTENT_TYPE.to_owned();
-        let content_range = representation.content_range;
-        let dto = gateway_dto::HeadObjectOutput {
-            content_length: Some(representation.content_length),
-            content_type: Some(content_type),
-            accept_ranges: Some(ACCEPT_RANGES_BYTES.to_string()),
-            last_modified: Some(timestamp(representation.last_modified)),
-            ..Default::default()
-        };
-        let output = HeadObjectOutputFacts {
-            dto,
-            etag: Some(ResponseEtag::from_stored(&representation.etag_hex)),
-        };
-        let mut response = read_answer(bucket, req.method(), req.headers(), output).await;
-        if let Some(content_range) = content_range {
-            response.headers.insert(
-                http::header::CONTENT_RANGE,
-                HeaderValue::from_str(&content_range)
-                    .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "invalid content range"))?,
-            );
-            response.status = Some(StatusCode::PARTIAL_CONTENT);
+        range: Option<&'a HTTPRangeSpec>,
+    ) -> futures::future::BoxFuture<'a, S3Result<Answered<HeadObjectOutputFacts>>> {
+        async move {
+            let representation =
+                veeam_sosapi::read_representation(store, bucket, kind, req.headers(), part_number, range).await?;
+            let content_type = veeam_sosapi::CONTENT_TYPE.to_owned();
+            let content_range = representation.content_range;
+            let dto = gateway_dto::HeadObjectOutput {
+                content_length: Some(representation.content_length),
+                content_type: Some(content_type),
+                accept_ranges: Some(ACCEPT_RANGES_BYTES.to_string()),
+                last_modified: Some(timestamp(representation.last_modified)),
+                ..Default::default()
+            };
+            let output = HeadObjectOutputFacts {
+                dto,
+                etag: Some(ResponseEtag::from_stored(&representation.etag_hex)),
+            };
+            let mut response = read_answer(bucket, req.method(), req.headers(), output).await;
+            if let Some(content_range) = content_range {
+                response.headers.insert(
+                    http::header::CONTENT_RANGE,
+                    HeaderValue::from_str(&content_range)
+                        .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "invalid content range"))?,
+                );
+                response.status = Some(StatusCode::PARTIAL_CONTENT);
+            }
+            Ok(response)
         }
-        Ok(response)
+        .boxed()
     }
 
     pub(crate) fn execute_head_object<'a>(

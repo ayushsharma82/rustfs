@@ -26,6 +26,7 @@ use super::{access, handler_error};
 use crate::app::metadata_listing::{self, MetadataListing};
 use crate::bucket_engine::dispatch::refuse_unrouted;
 use crate::runtime_sources::ServerContextSlot;
+use futures::future::BoxFuture;
 use rustfs_gateway::{Handler, HandlerResult, Req, Resp, ServiceBuilder};
 use rustfs_gateway_core::dialect::{Dialect, DialectError, DialectOverlay};
 use rustfs_gateway_dialect_rustfs_admin::native::extensions::s3;
@@ -69,7 +70,7 @@ pub(crate) fn register(builder: ServiceBuilder, server_ctx: &Arc<ServerContextSl
 }
 
 /// One metadata listing operation and the listing it is.
-trait Listing: ExtensionOperation<Input = ()> {
+trait Listing: ExtensionOperation<Input = ()> + 'static {
     const LISTING: MetadataListing;
     const METRIC: S3Operation;
 }
@@ -91,28 +92,30 @@ struct Listings {
 impl Listings {
     /// The access phase every gateway operation runs, then the listing check, deferred SSE refusal,
     /// metric count, and the listing.
-    async fn serve<O: Listing>(&self, request: Req<O>) -> HandlerResult<O> {
-        let mut envelope = access::admit(&self.server_ctx, request.context())
+    fn serve<'a, O: Listing>(&'a self, request: Req<O>) -> BoxFuture<'a, HandlerResult<O>> {
+        Box::pin(async move {
+            let mut envelope = access::admit(&self.server_ctx, request.context())
+                .await
+                .map_err(handler_error)?;
+            let bucket = request
+                .context()
+                .bucket()
+                .ok_or_else(|| handler_error(s3_error!(InternalError, "the listing names no bucket")))?
+                .as_str()
+                .to_owned();
+            let authorized = metadata_listing::authorize(&mut envelope, O::LISTING, &bucket).await;
+            let deferred = request.sse().deferred_refusal().map(|refusal| refusal.error().clone());
+            super::authorized_then(authorized, deferred, || {
+                record_s3_op(O::METRIC);
+                async move {
+                    // A metadata listing reads the object layer, which holds nothing of an engine bucket.
+                    refuse_unrouted(&bucket, O::NAME)?;
+                    let body = metadata_listing::answer(&envelope, O::LISTING, bucket).await?;
+                    Ok(Resp::new(AdminResponse::bytes("application/xml", body)))
+                }
+            })
             .await
-            .map_err(handler_error)?;
-        let bucket = request
-            .context()
-            .bucket()
-            .ok_or_else(|| handler_error(s3_error!(InternalError, "the listing names no bucket")))?
-            .as_str()
-            .to_owned();
-        let authorized = metadata_listing::authorize(&mut envelope, O::LISTING, &bucket).await;
-        let deferred = request.sse().deferred_refusal().map(|refusal| refusal.error().clone());
-        super::authorized_then(authorized, deferred, || {
-            record_s3_op(O::METRIC);
-            async move {
-                // A metadata listing reads the object layer, which holds nothing of an engine bucket.
-                refuse_unrouted(&bucket, O::NAME)?;
-                let body = metadata_listing::answer(&envelope, O::LISTING, bucket).await?;
-                Ok(Resp::new(AdminResponse::bytes("application/xml", body)))
-            }
         })
-        .await
     }
 }
 

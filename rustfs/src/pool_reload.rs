@@ -2921,13 +2921,8 @@ fn evaluate_pool_config_internal<'a>(
 
         // 1. Resolve & parse configuration source.
         let locked_sdc = locked_set_drive_count_for_store(store);
-        let candidate = match resolve_candidate_config(
-            runtime,
-            req.volumes.as_deref(),
-            req.volumes_spec.as_deref(),
-            locked_sdc,
-        )
-        .await
+        let candidate = match resolve_candidate_config(runtime, req.volumes.as_deref(), req.volumes_spec.as_deref(), locked_sdc)
+            .await
         {
             Ok(cfg) => {
                 for w in &cfg.parse_warnings {
@@ -5267,10 +5262,13 @@ fn execute_hot_reload_orchestrated<'a>(
         };
 
         let locked_sdc = locked_set_drive_count_for_store(&store);
-        let (target_endpoints, target_setup_type) =
-            EndpointServerPools::from_volumes_with_set_drive_count(&runtime.server_address, candidate_volumes.clone(), locked_sdc)
-                .await
-                .map_err(|err| PoolReloadError::InvalidArgument(format!("failed to parse target endpoints: {err}")))?;
+        let (target_endpoints, target_setup_type) = EndpointServerPools::from_volumes_with_set_drive_count(
+            &runtime.server_address,
+            candidate_volumes.clone(),
+            locked_sdc,
+        )
+        .await
+        .map_err(|err| PoolReloadError::InvalidArgument(format!("failed to parse target endpoints: {err}")))?;
 
         let local_in_target = target_endpoints
             .as_ref()

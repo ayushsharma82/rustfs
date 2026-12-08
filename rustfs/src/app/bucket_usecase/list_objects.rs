@@ -168,126 +168,134 @@ impl DefaultBucketUsecase {
         .boxed()
     }
 
-    async fn list_objects_page(&self, envelope: &mut RequestEnvelope, request: &PageRequest) -> S3Result<Page> {
-        let PageRequest { bucket, params, .. } = request;
-        validate_list_object_unordered_with_delimiter(params.delimiter.as_deref(), envelope.uri().query())?;
-        let store = get_validated_store(bucket).await?;
-        let incl_deleted = get_header(envelope.headers(), rustfs_utils::http::SUFFIX_INCLUDE_DELETED).as_deref() == Some("true");
-        let table_list_access = envelope.table_list_access().cloned();
-        if table_list_access.is_none() {
-            // Fail closed if a listing entry point reached the use case for a
-            // table-enabled bucket without attaching its table list filter.
-            match store.table_bucket_enabled(bucket).await {
-                Ok(true) => return Err(S3Error::from(ApiError::access_denied())),
-                Ok(false) => {}
-                Err(err) if crate::app::storage_api::bucket_usecase::error::is_err_bucket_not_found(&err) => {}
-                Err(err) => return Err(ApiError::from(err).into()),
-            }
-        }
-
-        // The on-demand migration envelope is decoded whether or not this bucket still merges: a
-        // token handed out under `list_through` must keep paginating after the policy is turned
-        // off (rustfs/backlog#2164).
-        let (merged_token, source_state) = if request.list_through {
-            prepare_odm_read_generation(&store, envelope, bucket).await;
-            let source_state = list_through::list_through_state(&store, bucket, envelope, params).await?;
-            if table_list_access.is_some() {
-                if source_state.is_some() {
-                    return Err(S3Error::with_message(
-                        S3ErrorCode::ServiceUnavailable,
-                        "protected table listings are unavailable while on-demand migration list-through is active",
-                    ));
-                }
-                (None, None)
-            } else {
-                (
-                    list_through::decode_list_cursor(params.decoded_continuation_token.as_deref())?,
-                    source_state,
-                )
-            }
-        } else {
-            (None, None)
-        };
-
-        if let Some(access) = table_list_access.as_ref() {
-            let info = table_list_isolation::list_objects_v2(
-                store.clone(),
-                access,
-                table_list_isolation::ListObjectsV2Request {
-                    bucket,
-                    prefix: &params.prefix,
-                    continuation_token: params.decoded_continuation_token.as_deref(),
-                    delimiter: params.delimiter.as_deref(),
-                    max_keys: params.max_keys,
-                    start_after: params.start_after_for_query.as_deref(),
-                    incl_deleted,
-                    opaque_cursor_supported: request.list_through,
-                },
-            )
-            .await?;
-            return Ok(Page {
-                info,
-                source_left_out: false,
-            });
-        }
-
-        Ok(match (source_state, merged_token.as_ref()) {
-            (None, Some(token)) if params.max_keys == 0 => {
-                // No source was consulted, so retain every unconsumed side and the original wire
-                // format without spending its progress budget.
-                let is_truncated = !token.local_done || !token.source_done;
-                Page {
-                    info: ListObjectsV2Info {
-                        is_truncated,
-                        next_continuation_token: params.decoded_continuation_token.clone().filter(|_| is_truncated),
-                        ..Default::default()
-                    },
-                    source_left_out: false,
+    fn list_objects_page<'a>(
+        &'a self,
+        envelope: &'a mut RequestEnvelope,
+        request: &'a PageRequest,
+    ) -> BoxFuture<'a, S3Result<Page>> {
+        async move {
+            let PageRequest { bucket, params, .. } = request;
+            validate_list_object_unordered_with_delimiter(params.delimiter.as_deref(), envelope.uri().query())?;
+            let store = get_validated_store(bucket).await?;
+            let incl_deleted =
+                get_header(envelope.headers(), rustfs_utils::http::SUFFIX_INCLUDE_DELETED).as_deref() == Some("true");
+            let table_list_access = envelope.table_list_access().cloned();
+            if table_list_access.is_none() {
+                // Fail closed if a listing entry point reached the use case for a
+                // table-enabled bucket without attaching its table list filter.
+                match store.table_bucket_enabled(bucket).await {
+                    Ok(true) => return Err(S3Error::from(ApiError::access_denied())),
+                    Ok(false) => {}
+                    Err(err) if crate::app::storage_api::bucket_usecase::error::is_err_bucket_not_found(&err) => {}
+                    Err(err) => return Err(ApiError::from(err).into()),
                 }
             }
-            (None, None) => {
-                let (continuation_token, start_after) = if request.allow_v1_scan_marker
-                    && params.decoded_continuation_token.is_none()
-                    && params.start_after_for_query.as_deref().is_some_and(is_v1_passthrough_cursor)
-                {
-                    (params.start_after_for_query.clone(), None)
+
+            // The on-demand migration envelope is decoded whether or not this bucket still merges: a
+            // token handed out under `list_through` must keep paginating after the policy is turned
+            // off (rustfs/backlog#2164).
+            let (merged_token, source_state) = if request.list_through {
+                prepare_odm_read_generation(&store, envelope, bucket).await;
+                let source_state = list_through::list_through_state(&store, bucket, envelope, params).await?;
+                if table_list_access.is_some() {
+                    if source_state.is_some() {
+                        return Err(S3Error::with_message(
+                            S3ErrorCode::ServiceUnavailable,
+                            "protected table listings are unavailable while on-demand migration list-through is active",
+                        ));
+                    }
+                    (None, None)
                 } else {
-                    (params.decoded_continuation_token.clone(), params.start_after_for_query.clone())
-                };
-                Page {
-                    info: store
-                        .list_objects_v2(
-                            bucket,
-                            &params.prefix,
-                            continuation_token,
-                            params.delimiter.clone(),
-                            params.max_keys,
-                            request.fetch_owner,
-                            start_after,
-                            incl_deleted,
-                        )
-                        .await
-                        .map_err(ApiError::from)?,
-                    source_left_out: false,
+                    (
+                        list_through::decode_list_cursor(params.decoded_continuation_token.as_deref())?,
+                        source_state,
+                    )
                 }
-            }
-            (state, token) => {
-                let outcome = list_through::merged_list_objects_v2(
-                    &store,
-                    state.as_ref(),
-                    bucket,
-                    params,
-                    request.fetch_owner,
-                    incl_deleted,
-                    token,
+            } else {
+                (None, None)
+            };
+
+            if let Some(access) = table_list_access.as_ref() {
+                let info = table_list_isolation::list_objects_v2(
+                    store.clone(),
+                    access,
+                    table_list_isolation::ListObjectsV2Request {
+                        bucket,
+                        prefix: &params.prefix,
+                        continuation_token: params.decoded_continuation_token.as_deref(),
+                        delimiter: params.delimiter.as_deref(),
+                        max_keys: params.max_keys,
+                        start_after: params.start_after_for_query.as_deref(),
+                        incl_deleted,
+                        opaque_cursor_supported: request.list_through,
+                    },
                 )
                 .await?;
-                Page {
-                    info: outcome.info,
-                    source_left_out: outcome.degraded,
-                }
+                return Ok(Page {
+                    info,
+                    source_left_out: false,
+                });
             }
-        })
+
+            Ok(match (source_state, merged_token.as_ref()) {
+                (None, Some(token)) if params.max_keys == 0 => {
+                    // No source was consulted, so retain every unconsumed side and the original wire
+                    // format without spending its progress budget.
+                    let is_truncated = !token.local_done || !token.source_done;
+                    Page {
+                        info: ListObjectsV2Info {
+                            is_truncated,
+                            next_continuation_token: params.decoded_continuation_token.clone().filter(|_| is_truncated),
+                            ..Default::default()
+                        },
+                        source_left_out: false,
+                    }
+                }
+                (None, None) => {
+                    let (continuation_token, start_after) = if request.allow_v1_scan_marker
+                        && params.decoded_continuation_token.is_none()
+                        && params.start_after_for_query.as_deref().is_some_and(is_v1_passthrough_cursor)
+                    {
+                        (params.start_after_for_query.clone(), None)
+                    } else {
+                        (params.decoded_continuation_token.clone(), params.start_after_for_query.clone())
+                    };
+                    Page {
+                        info: store
+                            .list_objects_v2(
+                                bucket,
+                                &params.prefix,
+                                continuation_token,
+                                params.delimiter.clone(),
+                                params.max_keys,
+                                request.fetch_owner,
+                                start_after,
+                                incl_deleted,
+                            )
+                            .await
+                            .map_err(ApiError::from)?,
+                        source_left_out: false,
+                    }
+                }
+                (state, token) => {
+                    let outcome = list_through::merged_list_objects_v2(
+                        &store,
+                        state.as_ref(),
+                        bucket,
+                        params,
+                        request.fetch_owner,
+                        incl_deleted,
+                        token,
+                    )
+                    .await?;
+                    Page {
+                        info: outcome.info,
+                        source_left_out: outcome.degraded,
+                    }
+                }
+            })
+        }
+        .boxed()
     }
 }
 

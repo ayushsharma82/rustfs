@@ -154,20 +154,15 @@ async fn maybe_pause_after_restore_status_commit(bucket: &str, object: &str) {
 }
 
 impl DefaultObjectUsecase {
-    #[instrument(
-        name = "execute_restore_object",
-        level = "debug",
-        skip(self, envelope, bucket, object, version_id, restore_request)
-    )]
-    pub(crate) async fn execute_restore_object_owned(
+    pub(crate) fn execute_restore_object_owned(
         &self,
         envelope: RequestEnvelope,
         bucket: String,
         object: String,
         version_id: Option<String>,
         restore_request: Option<RestoreRequest>,
-    ) -> S3Result<RestoreObjectOutput> {
-        async move {
+    ) -> futures::future::BoxFuture<'_, S3Result<RestoreObjectOutput>> {
+        let fut = async move {
             if let Some(context) = &self.context {
                 let _ = context.object_store();
             }
@@ -534,9 +529,8 @@ impl DefaultObjectUsecase {
                 &HeaderMap::new(),
             );
             result
-        }
-        .boxed()
-        .await
+        };
+        tracing::Instrument::instrument(fut, tracing::debug_span!("execute_restore_object")).boxed()
     }
 }
 
