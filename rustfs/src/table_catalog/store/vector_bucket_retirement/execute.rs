@@ -3,6 +3,8 @@
 
 use super::*;
 
+type LoadedBucketRetirementProgressPage = (CatalogMetadataRef, VectorBucketCatalogRetirementProgressPageV1);
+
 pub(super) enum CatalogRetirementProgressRequirement {
     Prepared,
     Recoverable,
@@ -10,70 +12,75 @@ pub(super) enum CatalogRetirementProgressRequirement {
 }
 
 impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
-    async fn load_bucket_retirement_progress_pages(
-        &self,
-        authority: &VectorBucketCatalogRetirementV1,
-        plan: &LoadedBucketRetirementPlan,
-        fence: &TableCatalogObjectMutationFence,
-    ) -> TableCatalogStoreResult<Vec<(CatalogMetadataRef, VectorBucketCatalogRetirementProgressPageV1)>> {
-        let bucket = authority.bucket.to_handle()?;
-        let mut progress_pages = Vec::with_capacity(plan.pages.len());
-        for loaded_page in &plan.pages {
+    fn load_bucket_retirement_progress_pages<'a>(
+        &'a self,
+        authority: &'a VectorBucketCatalogRetirementV1,
+        plan: &'a LoadedBucketRetirementPlan,
+        fence: &'a TableCatalogObjectMutationFence,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<Vec<LoadedBucketRetirementProgressPage>>> {
+        Box::pin(async move {
+            let bucket = authority.bucket.to_handle()?;
+            let mut progress_pages = Vec::with_capacity(plan.pages.len());
+            for loaded_page in &plan.pages {
+                fence.ensure_held()?;
+                let path = self.paths.vector_bucket_retirement_page_path(
+                    &bucket,
+                    authority.retirement_id,
+                    "progress",
+                    loaded_page.page.page_id,
+                )?;
+                let object = self
+                    .backend
+                    .read_object_limited(self.catalog_bucket(), &path, VECTOR_RETIREMENT_PROGRESS_MAX_BYTES)
+                    .await?
+                    .ok_or_else(|| {
+                        TableCatalogStoreError::Unavailable("Catalog retirement progress is missing; recovery is required".into())
+                    })?;
+                let progress: VectorBucketCatalogRetirementProgressPageV1 = decode_vector_maintenance_record(&object.data)?;
+                if progress.bucket != authority.bucket
+                    || progress.retirement_id != authority.retirement_id
+                    || progress.plan_page != loaded_page.reference
+                    || progress.targets.len() != loaded_page.page.targets.len()
+                {
+                    return Err(maintenance_error("Catalog progress does not bind the complete original plan page"));
+                }
+                let reference = CatalogMetadataRef::from_read(CatalogObjectKey::try_new(path)?, &object)?;
+                if reference.etag().is_none_or(str::is_empty) {
+                    return Err(maintenance_error("Catalog progress has no exact native ETag"));
+                }
+                progress_pages.push((reference, progress));
+            }
             fence.ensure_held()?;
-            let path = self.paths.vector_bucket_retirement_page_path(
-                &bucket,
-                authority.retirement_id,
-                "progress",
-                loaded_page.page.page_id,
-            )?;
-            let object = self
-                .backend
-                .read_object_limited(self.catalog_bucket(), &path, VECTOR_RETIREMENT_PROGRESS_MAX_BYTES)
-                .await?
-                .ok_or_else(|| {
-                    TableCatalogStoreError::Unavailable("Catalog retirement progress is missing; recovery is required".into())
-                })?;
-            let progress: VectorBucketCatalogRetirementProgressPageV1 = decode_vector_maintenance_record(&object.data)?;
-            if progress.bucket != authority.bucket
-                || progress.retirement_id != authority.retirement_id
-                || progress.plan_page != loaded_page.reference
-                || progress.targets.len() != loaded_page.page.targets.len()
-            {
-                return Err(maintenance_error("Catalog progress does not bind the complete original plan page"));
-            }
-            let reference = CatalogMetadataRef::from_read(CatalogObjectKey::try_new(path)?, &object)?;
-            if reference.etag().is_none_or(str::is_empty) {
-                return Err(maintenance_error("Catalog progress has no exact native ETag"));
-            }
-            progress_pages.push((reference, progress));
-        }
-        fence.ensure_held()?;
-        Ok(progress_pages)
+            Ok(progress_pages)
+        })
     }
 
-    async fn require_bucket_retirement_exact_source(
-        &self,
-        target: &VectorCatalogRetirementTargetV1,
-        fence: &TableCatalogObjectMutationFence,
-    ) -> TableCatalogStoreResult<()> {
-        let reference = CatalogMetadataRef::try_from(&catalog_retirement_target_reference(target))?;
-        let limit = usize::try_from(target.content_length).map_err(|_| maintenance_error("Catalog source length overflow"))?;
-        if limit > VECTOR_BUCKET_RETIREMENT_PAGE_MAX_BYTES {
-            return Err(maintenance_error("Catalog source exceeds its validated byte bound"));
-        }
-        let object = self
-            .backend
-            .read_object_limited(self.catalog_bucket(), &target.object_key, limit)
-            .await?
-            .ok_or_else(|| TableCatalogStoreError::Conflict("pending Catalog retirement source is absent".into()))?;
-        reference.verify_read(&object)?;
-        let observed = CatalogMetadataRef::from_read(reference.object_key().clone(), &object)?;
-        if CatalogMetadataRefRecordV1::from(&observed) != catalog_retirement_target_reference(target) {
-            return Err(TableCatalogStoreError::Conflict(
-                "pending Catalog retirement native identity changed".into(),
-            ));
-        }
-        fence.ensure_held()
+    fn require_bucket_retirement_exact_source<'a>(
+        &'a self,
+        target: &'a VectorCatalogRetirementTargetV1,
+        fence: &'a TableCatalogObjectMutationFence,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<()>> {
+        Box::pin(async move {
+            let reference = CatalogMetadataRef::try_from(&catalog_retirement_target_reference(target))?;
+            let limit =
+                usize::try_from(target.content_length).map_err(|_| maintenance_error("Catalog source length overflow"))?;
+            if limit > VECTOR_BUCKET_RETIREMENT_PAGE_MAX_BYTES {
+                return Err(maintenance_error("Catalog source exceeds its validated byte bound"));
+            }
+            let object = self
+                .backend
+                .read_object_limited(self.catalog_bucket(), &target.object_key, limit)
+                .await?
+                .ok_or_else(|| TableCatalogStoreError::Conflict("pending Catalog retirement source is absent".into()))?;
+            reference.verify_read(&object)?;
+            let observed = CatalogMetadataRef::from_read(reference.object_key().clone(), &object)?;
+            if CatalogMetadataRefRecordV1::from(&observed) != catalog_retirement_target_reference(target) {
+                return Err(TableCatalogStoreError::Conflict(
+                    "pending Catalog retirement native identity changed".into(),
+                ));
+            }
+            fence.ensure_held()
+        })
     }
 
     pub(super) fn verify_bucket_retirement_sources_and_progress_with_plan<'a>(
@@ -166,99 +173,141 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         })
     }
 
-    async fn execute_bucket_retirement_target_with_progress(
-        &self,
-        validated: &ValidatedBucketCatalogRetirement,
-        planned: &CatalogRetirementPlannedTarget,
-        page_progress: &mut (CatalogMetadataRef, VectorBucketCatalogRetirementProgressPageV1),
-        execution: &CatalogCleanupExecution,
-        fence: &TableCatalogObjectMutationFence,
-    ) -> TableCatalogStoreResult<()> {
-        let authority = &validated.authority;
-        let ordinal = usize::from(planned.ordinal);
-        match page_progress.1.targets[ordinal].state {
-            VectorCatalogRetirementTargetState::DeleteAcknowledged => return Ok(()),
-            VectorCatalogRetirementTargetState::Pending => {}
-            VectorCatalogRetirementTargetState::InFlight | VectorCatalogRetirementTargetState::Unknown => {
-                return Err(TableCatalogStoreError::Unavailable(
-                    "Catalog target requires original native recovery confirmation".into(),
-                ));
+    fn execute_bucket_retirement_target_with_progress<'a>(
+        &'a self,
+        validated: &'a ValidatedBucketCatalogRetirement,
+        planned: &'a CatalogRetirementPlannedTarget,
+        page_progress: &'a mut (CatalogMetadataRef, VectorBucketCatalogRetirementProgressPageV1),
+        execution: &'a CatalogCleanupExecution,
+        fence: &'a TableCatalogObjectMutationFence,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<()>> {
+        Box::pin(async move {
+            let authority = &validated.authority;
+            let ordinal = usize::from(planned.ordinal);
+            match page_progress.1.targets[ordinal].state {
+                VectorCatalogRetirementTargetState::DeleteAcknowledged => return Ok(()),
+                VectorCatalogRetirementTargetState::Pending => {}
+                VectorCatalogRetirementTargetState::InFlight | VectorCatalogRetirementTargetState::Unknown => {
+                    return Err(TableCatalogStoreError::Unavailable(
+                        "Catalog target requires original native recovery confirmation".into(),
+                    ));
+                }
             }
-        }
-        let bucket = authority.bucket.to_handle()?;
-        self.backend.revalidate_bucket_handle(&bucket).await?;
-        self.require_bucket_retirement_exact_source(&planned.target, fence).await?;
-        let reference = page_progress.0.clone();
-        let mut progress = page_progress.1.clone();
-        progress.previous_revision = Some(progress.revision);
-        progress.revision = Uuid::new_v4();
-        progress.targets[ordinal] = VectorCatalogRetirementTargetProgressV1 {
-            ordinal: planned.ordinal,
-            state: VectorCatalogRetirementTargetState::InFlight,
-            dispatch_id: Some(Uuid::new_v4()),
-            worker_instance_id: Some(execution.worker_instance_id),
-            worker_boot_id: Some(execution.worker_boot_id),
-            started_at: Some(maintenance_now()),
-            acknowledged_at: None,
-            failure: None,
-        };
-        let in_flight = self
-            .write_bucket_retirement_record(reference.object_key().as_str(), Some(&reference), &progress, fence)
-            .await?;
-        *page_progress = (in_flight.clone(), progress.clone());
-        #[cfg(test)]
-        {
-            let mut observed = CatalogRetirementObservedTarget::new(planned, &in_flight, &progress);
-            observed.previous_progress_ref = Some((&reference).into());
-            observed.progress_publish = Some(CatalogRetirementObservedOutcome::Succeeded);
-            checkpoint(
-                CatalogRetirementObservedPhase::BeforeTargetDispatch,
-                authority,
-                &validated.reference,
-                Some(observed),
-            )
-            .await?;
-        }
-        self.backend.revalidate_bucket_handle(&bucket).await?;
-        fence.ensure_held()?;
-        begin_publication_mutation()?;
-        // This await owns the real conditional native call. Cancellation or loss
-        // before durable acknowledgment leaves its original InFlight evidence.
-        let native = self
-            .backend
-            .delete_object_if_match_fenced(self.catalog_bucket(), &planned.target.object_key, &planned.target.etag, fence)
-            .await;
-        let subsequent_fence = native.is_ok().then(|| fence.ensure_held());
-        #[cfg(test)]
-        let observed_before_publication = {
-            let mut observed = CatalogRetirementObservedTarget::new(planned, &in_flight, &progress);
-            observed.fenced_delete = Some(CatalogRetirementObservedOutcome::from_result(&native));
-            observed.subsequent_fence = subsequent_fence.as_ref().map(CatalogRetirementObservedOutcome::from_result);
-            observed
-        };
-        #[cfg(test)]
-        let after_native = checkpoint(
-            CatalogRetirementObservedPhase::TargetNativeReturned,
-            authority,
-            &validated.reference,
-            Some(observed_before_publication.clone()),
-        )
-        .await;
-        if let Err(error) = native {
+            let bucket = authority.bucket.to_handle()?;
+            self.backend.revalidate_bucket_handle(&bucket).await?;
+            self.require_bucket_retirement_exact_source(&planned.target, fence).await?;
+            let reference = page_progress.0.clone();
+            let mut progress = page_progress.1.clone();
             progress.previous_revision = Some(progress.revision);
             progress.revision = Uuid::new_v4();
-            progress.targets[ordinal].state = VectorCatalogRetirementTargetState::Unknown;
-            progress.targets[ordinal].failure = Some(VectorMaintenanceFailureCode::UnknownOutcome);
-            // An unsuccessful diagnostic update leaves the durable InFlight
-            // state. Preserve the original native error in either case.
-            let _unknown = self
+            progress.targets[ordinal] = VectorCatalogRetirementTargetProgressV1 {
+                ordinal: planned.ordinal,
+                state: VectorCatalogRetirementTargetState::InFlight,
+                dispatch_id: Some(Uuid::new_v4()),
+                worker_instance_id: Some(execution.worker_instance_id),
+                worker_boot_id: Some(execution.worker_boot_id),
+                started_at: Some(maintenance_now()),
+                acknowledged_at: None,
+                failure: None,
+            };
+            let in_flight = self
+                .write_bucket_retirement_record(reference.object_key().as_str(), Some(&reference), &progress, fence)
+                .await?;
+            *page_progress = (in_flight.clone(), progress.clone());
+            #[cfg(test)]
+            {
+                let mut observed = CatalogRetirementObservedTarget::new(planned, &in_flight, &progress);
+                observed.previous_progress_ref = Some((&reference).into());
+                observed.progress_publish = Some(CatalogRetirementObservedOutcome::Succeeded);
+                checkpoint(
+                    CatalogRetirementObservedPhase::BeforeTargetDispatch,
+                    authority,
+                    &validated.reference,
+                    Some(observed),
+                )
+                .await?;
+            }
+            self.backend.revalidate_bucket_handle(&bucket).await?;
+            fence.ensure_held()?;
+            begin_publication_mutation()?;
+            // This await owns the real conditional native call. Cancellation or loss
+            // before durable acknowledgment leaves its original InFlight evidence.
+            let native = self
+                .backend
+                .delete_object_if_match_fenced(self.catalog_bucket(), &planned.target.object_key, &planned.target.etag, fence)
+                .await;
+            let subsequent_fence = native.is_ok().then(|| fence.ensure_held());
+            #[cfg(test)]
+            let observed_before_publication = {
+                let mut observed = CatalogRetirementObservedTarget::new(planned, &in_flight, &progress);
+                observed.fenced_delete = Some(CatalogRetirementObservedOutcome::from_result(&native));
+                observed.subsequent_fence = subsequent_fence.as_ref().map(CatalogRetirementObservedOutcome::from_result);
+                observed
+            };
+            #[cfg(test)]
+            let after_native = checkpoint(
+                CatalogRetirementObservedPhase::TargetNativeReturned,
+                authority,
+                &validated.reference,
+                Some(observed_before_publication.clone()),
+            )
+            .await;
+            if let Err(error) = native {
+                progress.previous_revision = Some(progress.revision);
+                progress.revision = Uuid::new_v4();
+                progress.targets[ordinal].state = VectorCatalogRetirementTargetState::Unknown;
+                progress.targets[ordinal].failure = Some(VectorMaintenanceFailureCode::UnknownOutcome);
+                // An unsuccessful diagnostic update leaves the durable InFlight
+                // state. Preserve the original native error in either case.
+                let _unknown = self
+                    .write_bucket_retirement_record(in_flight.object_key().as_str(), Some(&in_flight), &progress, fence)
+                    .await;
+                #[cfg(test)]
+                {
+                    let mut observed = observed_before_publication;
+                    observed.progress_publish = Some(CatalogRetirementObservedOutcome::from_result(&_unknown));
+                    match &_unknown {
+                        Ok(reference) => {
+                            observed.previous_progress_ref = Some((&in_flight).into());
+                            observed.progress_ref = reference.into();
+                            observed.progress = Box::new(progress.clone());
+                        }
+                        Err(_) => observed.attempted_progress = Some(Box::new(progress.clone())),
+                    }
+                    let _observed = checkpoint(
+                        CatalogRetirementObservedPhase::TargetProgressPublished,
+                        authority,
+                        &validated.reference,
+                        Some(observed),
+                    )
+                    .await;
+                }
+                if let Ok(unknown_ref) = _unknown {
+                    *page_progress = (unknown_ref, progress);
+                }
+                return Err(error);
+            }
+            subsequent_fence.ok_or_else(|| maintenance_error("successful Catalog delete has no final fence result"))??;
+            #[cfg(test)]
+            after_native?;
+            progress.previous_revision = Some(progress.revision);
+            progress.revision = Uuid::new_v4();
+            progress.targets[ordinal].state = VectorCatalogRetirementTargetState::DeleteAcknowledged;
+            let now_ts = OffsetDateTime::now_utc();
+            let clamped_ack = progress.targets[ordinal]
+                .started_at
+                .as_deref()
+                .and_then(|start| vector_maintenance_timestamp(start).ok())
+                .map_or(now_ts, |start| now_ts.max(start));
+            progress.targets[ordinal].acknowledged_at = Some(maintenance_format_time(clamped_ack));
+            let published = self
                 .write_bucket_retirement_record(in_flight.object_key().as_str(), Some(&in_flight), &progress, fence)
                 .await;
             #[cfg(test)]
-            {
+            let after_progress = {
                 let mut observed = observed_before_publication;
-                observed.progress_publish = Some(CatalogRetirementObservedOutcome::from_result(&_unknown));
-                match &_unknown {
+                observed.progress_publish = Some(CatalogRetirementObservedOutcome::from_result(&published));
+                match &published {
                     Ok(reference) => {
                         observed.previous_progress_ref = Some((&in_flight).into());
                         observed.progress_ref = reference.into();
@@ -266,60 +315,20 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     }
                     Err(_) => observed.attempted_progress = Some(Box::new(progress.clone())),
                 }
-                let _observed = checkpoint(
+                checkpoint(
                     CatalogRetirementObservedPhase::TargetProgressPublished,
                     authority,
                     &validated.reference,
                     Some(observed),
                 )
-                .await;
-            }
-            if let Ok(unknown_ref) = _unknown {
-                *page_progress = (unknown_ref, progress);
-            }
-            return Err(error);
-        }
-        subsequent_fence.ok_or_else(|| maintenance_error("successful Catalog delete has no final fence result"))??;
-        #[cfg(test)]
-        after_native?;
-        progress.previous_revision = Some(progress.revision);
-        progress.revision = Uuid::new_v4();
-        progress.targets[ordinal].state = VectorCatalogRetirementTargetState::DeleteAcknowledged;
-        let now_ts = OffsetDateTime::now_utc();
-        let clamped_ack = progress.targets[ordinal]
-            .started_at
-            .as_deref()
-            .and_then(|start| vector_maintenance_timestamp(start).ok())
-            .map_or(now_ts, |start| now_ts.max(start));
-        progress.targets[ordinal].acknowledged_at = Some(maintenance_format_time(clamped_ack));
-        let published = self
-            .write_bucket_retirement_record(in_flight.object_key().as_str(), Some(&in_flight), &progress, fence)
-            .await;
-        #[cfg(test)]
-        let after_progress = {
-            let mut observed = observed_before_publication;
-            observed.progress_publish = Some(CatalogRetirementObservedOutcome::from_result(&published));
-            match &published {
-                Ok(reference) => {
-                    observed.previous_progress_ref = Some((&in_flight).into());
-                    observed.progress_ref = reference.into();
-                    observed.progress = Box::new(progress.clone());
-                }
-                Err(_) => observed.attempted_progress = Some(Box::new(progress.clone())),
-            }
-            checkpoint(
-                CatalogRetirementObservedPhase::TargetProgressPublished,
-                authority,
-                &validated.reference,
-                Some(observed),
-            )
-            .await
-        };
-        let published_ref = published?;
-        *page_progress = (published_ref, progress);
-        #[cfg(test)]
-        after_progress?;
-        fence.ensure_held()
+                .await
+            };
+            let published_ref = published?;
+            *page_progress = (published_ref, progress);
+            #[cfg(test)]
+            after_progress?;
+            fence.ensure_held()
+        })
     }
 
     pub(super) fn execute_bucket_retirement_after_validation<'a>(

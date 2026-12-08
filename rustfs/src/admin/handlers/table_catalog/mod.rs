@@ -1742,50 +1742,55 @@ where
         })
     }
 
-    async fn begin_bucket_publication_inner(&self, table_bucket: &str) -> crate::table_catalog::TableCatalogStoreResult<()> {
-        {
-            let mut publication = self.publication.lock();
-            if publication.phase != TableCommitPublicationPhase::Discovering {
-                return Err(crate::table_catalog::TableCatalogStoreError::Internal(
-                    "table-bucket commit publication must begin before publication preparation".to_string(),
-                ));
-            }
-            if publication.bucket_fence.as_deref() == Some(table_bucket) {
-                return Ok(());
-            }
-            if publication.bucket_fence.is_some() {
-                return Err(crate::table_catalog::TableCatalogStoreError::Internal(
-                    "table commit publication cannot span table buckets".to_string(),
-                ));
-            }
-            publication.bucket_fence = Some(table_bucket.to_string());
-        }
-        let migration_guards = match self.backend.acquire_catalog_migration_read_guards(table_bucket).await {
-            Ok(guards) => guards,
-            Err(err) => {
-                self.publication.lock().bucket_fence = None;
-                return Err(err);
-            }
-        };
-        let publication_lock = crate::table_catalog::default_table_bucket_publication_lock_path();
-        let guard = match self.backend.acquire_write_lock(table_bucket, &publication_lock).await {
-            Ok(guard) => guard,
-            Err(err) => {
+    fn begin_bucket_publication_inner<'a>(
+        &'a self,
+        table_bucket: &'a str,
+    ) -> BoxFuture<'a, crate::table_catalog::TableCatalogStoreResult<()>> {
+        Box::pin(async move {
+            {
                 let mut publication = self.publication.lock();
-                publication.bucket_fence = None;
-                publication.catalog_migration_read_permit = false;
-                return Err(err);
+                if publication.phase != TableCommitPublicationPhase::Discovering {
+                    return Err(crate::table_catalog::TableCatalogStoreError::Internal(
+                        "table-bucket commit publication must begin before publication preparation".to_string(),
+                    ));
+                }
+                if publication.bucket_fence.as_deref() == Some(table_bucket) {
+                    return Ok(());
+                }
+                if publication.bucket_fence.is_some() {
+                    return Err(crate::table_catalog::TableCatalogStoreError::Internal(
+                        "table commit publication cannot span table buckets".to_string(),
+                    ));
+                }
+                publication.bucket_fence = Some(table_bucket.to_string());
             }
-        };
-        let mut publication = self.publication.lock();
-        publication.catalog_migration_read_permit = !migration_guards.is_empty();
-        publication.guards.extend(
-            migration_guards
-                .into_iter()
-                .map(|guard| Arc::new(parking_lot::Mutex::new(guard))),
-        );
-        publication.guards.push(Arc::new(parking_lot::Mutex::new(guard)));
-        Ok(())
+            let migration_guards = match self.backend.acquire_catalog_migration_read_guards(table_bucket).await {
+                Ok(guards) => guards,
+                Err(err) => {
+                    self.publication.lock().bucket_fence = None;
+                    return Err(err);
+                }
+            };
+            let publication_lock = crate::table_catalog::default_table_bucket_publication_lock_path();
+            let guard = match self.backend.acquire_write_lock(table_bucket, &publication_lock).await {
+                Ok(guard) => guard,
+                Err(err) => {
+                    let mut publication = self.publication.lock();
+                    publication.bucket_fence = None;
+                    publication.catalog_migration_read_permit = false;
+                    return Err(err);
+                }
+            };
+            let mut publication = self.publication.lock();
+            publication.catalog_migration_read_permit = !migration_guards.is_empty();
+            publication.guards.extend(
+                migration_guards
+                    .into_iter()
+                    .map(|guard| Arc::new(parking_lot::Mutex::new(guard))),
+            );
+            publication.guards.push(Arc::new(parking_lot::Mutex::new(guard)));
+            Ok(())
+        })
     }
 
     fn prepare_publication<'a>(
@@ -3112,16 +3117,16 @@ where
     })
 }
 
-async fn enable_table_bucket_response<S>(
-    store: &S,
-    publication: &impl crate::table_catalog::TableCatalogObjectBackend,
-    object_store: &ECStore,
-    bucket: &str,
-) -> S3Result<TableBucketResponse>
+fn enable_table_bucket_response<'a, S>(
+    store: &'a S,
+    publication: &'a impl crate::table_catalog::TableCatalogObjectBackend,
+    object_store: &'a ECStore,
+    bucket: &'a str,
+) -> BoxFuture<'a, S3Result<TableBucketResponse>>
 where
     S: crate::table_catalog::TableCatalogStore + ?Sized,
 {
-    let future: BoxFuture<'_, S3Result<TableBucketResponse>> = Box::pin(async move {
+    Box::pin(async move {
         crate::table_catalog::TableCommitPublication::begin_table_bucket(publication, bucket)
             .await
             .map_err(catalog_store_error)?;
@@ -3138,8 +3143,7 @@ where
         }
         ensure_table_bucket_entry(store, bucket, true).await?;
         table_bucket_response(store, bucket, true).await
-    });
-    future.await
+    })
 }
 
 fn cleanup_empty_table_bucket_response<'a, B>(

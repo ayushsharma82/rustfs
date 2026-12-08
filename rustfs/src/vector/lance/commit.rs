@@ -797,50 +797,51 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
         .boxed()
     }
 
-    pub(super) async fn write_base(
-        &self,
-        access: &ManagedObjectAccess,
-        request: &ManifestPrepareRequest,
-    ) -> Result<DatasetSnapshot<B>, LanceManifestError> {
+    pub(super) fn write_base<'a>(
+        &'a self,
+        access: &'a ManagedObjectAccess,
+        request: &'a ManifestPrepareRequest,
+    ) -> BoxFuture<'a, Result<DatasetSnapshot<B>, LanceManifestError>> {
         self.open_write_base(access, request, Some(request.parts.expected_head.clone()))
-            .await
     }
 
-    pub(super) async fn maintenance_base(
-        &self,
-        access: &ManagedObjectAccess,
-        request: &ManifestPrepareRequest,
-    ) -> Result<DatasetSnapshot<B>, LanceManifestError> {
-        self.open_write_base(access, request, None).await
+    pub(super) fn maintenance_base<'a>(
+        &'a self,
+        access: &'a ManagedObjectAccess,
+        request: &'a ManifestPrepareRequest,
+    ) -> BoxFuture<'a, Result<DatasetSnapshot<B>, LanceManifestError>> {
+        self.open_write_base(access, request, None)
     }
 
-    async fn open_write_base(
-        &self,
-        access: &ManagedObjectAccess,
-        request: &ManifestPrepareRequest,
+    fn open_write_base<'a>(
+        &'a self,
+        access: &'a ManagedObjectAccess,
+        request: &'a ManifestPrepareRequest,
         computation_base: Option<CatalogExpectedHead>,
-    ) -> Result<DatasetSnapshot<B>, LanceManifestError> {
-        self.inner.check_access(access)?;
-        self.inner.check_request(request)?;
-        if self.inner.head().await?.expected_head() != request.parts.expected_head {
-            return Err(LanceManifestError::ExpectedHeadConflict);
-        }
-        let reference = request
-            .parts
-            .expected_head
-            .metadata()
-            .ok_or(LanceManifestError::ReferenceMismatch {
-                reason: "Dataset writes require an existing Catalog manifest",
-            })?;
-        let descriptor = request
-            .parts
-            .expected_head
-            .format_descriptor()
-            .ok_or(LanceManifestError::ReferenceMismatch {
-                reason: "Dataset writes require an existing Catalog descriptor",
-            })?;
-        let version = self.inner.descriptor(descriptor)?.manifest_version();
-        self.open_selected(reference, descriptor, version, computation_base).await
+    ) -> BoxFuture<'a, Result<DatasetSnapshot<B>, LanceManifestError>> {
+        Box::pin(async move {
+            self.inner.check_access(access)?;
+            self.inner.check_request(request)?;
+            if self.inner.head().await?.expected_head() != request.parts.expected_head {
+                return Err(LanceManifestError::ExpectedHeadConflict);
+            }
+            let reference = request
+                .parts
+                .expected_head
+                .metadata()
+                .ok_or(LanceManifestError::ReferenceMismatch {
+                    reason: "Dataset writes require an existing Catalog manifest",
+                })?;
+            let descriptor = request
+                .parts
+                .expected_head
+                .format_descriptor()
+                .ok_or(LanceManifestError::ReferenceMismatch {
+                    reason: "Dataset writes require an existing Catalog descriptor",
+                })?;
+            let version = self.inner.descriptor(descriptor)?.manifest_version();
+            self.open_selected(reference, descriptor, version, computation_base).await
+        })
     }
 
     pub(crate) fn put_vectors<'a>(
@@ -980,17 +981,19 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
         })
     }
 
-    pub(super) async fn open_for_compaction(
-        &self,
+    pub(super) fn open_for_compaction<'a>(
+        &'a self,
         version: u64,
         handler: Arc<CompactionCommitHandler<B>>,
-    ) -> Result<Dataset, DatasetError> {
-        Ok(DatasetBuilder::from_uri(&self.inner.uri)
-            .with_session(self.inner.session.clone())
-            .with_commit_handler(handler)
-            .with_version(version)
-            .load()
-            .await?)
+    ) -> BoxFuture<'a, Result<Dataset, DatasetError>> {
+        Box::pin(async move {
+            Ok(DatasetBuilder::from_uri(&self.inner.uri)
+                .with_session(self.inner.session.clone())
+                .with_commit_handler(handler)
+                .with_version(version)
+                .load()
+                .await?)
+        })
     }
 
     #[cfg(test)]
@@ -1062,6 +1065,8 @@ pub(crate) struct DatasetSnapshot<B: TableCatalogObjectBackend> {
     descriptor_ann_partitions: Option<u32>,
 }
 
+type LanceBatchStream = BoxStream<'static, Result<Vec<ProjectedVector>, DatasetError>>;
+
 impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
     pub(crate) fn info(&self) -> &CommittedManifestInfo {
         &self.info
@@ -1079,21 +1084,23 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
         .boxed()
     }
 
-    pub(crate) async fn list_stream(
-        &self,
+    pub(crate) fn list_stream<'a>(
+        &'a self,
         offset: u64,
         stride: NonZeroU8,
         projection: VectorProjection,
-    ) -> Result<BoxStream<'static, Result<Vec<ProjectedVector>, DatasetError>>, DatasetError> {
-        self.owner.check_guard()?;
-        let owner = self.owner.clone();
-        let stream = dataset::list_stream(&self.dataset, offset, stride, projection).await?;
-        Ok(stream
-            .map(move |batch| {
-                owner.check_guard()?;
-                batch
-            })
-            .boxed())
+    ) -> BoxFuture<'a, Result<LanceBatchStream, DatasetError>> {
+        Box::pin(async move {
+            self.owner.check_guard()?;
+            let owner = self.owner.clone();
+            let stream = dataset::list_stream(&self.dataset, offset, stride, projection).await?;
+            Ok(stream
+                .map(move |batch| {
+                    owner.check_guard()?;
+                    batch
+                })
+                .boxed())
+        })
     }
 
     #[cfg(test)]
@@ -1683,160 +1690,174 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
         .boxed()
     }
 
-    async fn bind_committed_dataset_files(
-        &self,
-        validated: &mut ValidatedLanceManifest,
-        reference: &CatalogMetadataRef,
-    ) -> Result<Option<CatalogRetirementValidation>, LanceManifestError> {
-        self.bind_manifest_file_identities(validated).await?;
-        let proof = if let Some(guard) = &self.guard {
-            Some(
-                self.catalog
-                    .validate_vector_references_with_guard(guard, reference, &self.reference_identities(validated, reference)?)
-                    .await?,
-            )
-        } else {
-            None
-        };
-        self.check_guard()?;
-        Ok(proof)
+    fn bind_committed_dataset_files<'a>(
+        &'a self,
+        validated: &'a mut ValidatedLanceManifest,
+        reference: &'a CatalogMetadataRef,
+    ) -> BoxFuture<'a, Result<Option<CatalogRetirementValidation>, LanceManifestError>> {
+        Box::pin(async move {
+            self.bind_manifest_file_identities(validated).await?;
+            let proof = if let Some(guard) = &self.guard {
+                Some(
+                    self.catalog
+                        .validate_vector_references_with_guard(
+                            guard,
+                            reference,
+                            &self.reference_identities(validated, reference)?,
+                        )
+                        .await?,
+                )
+            } else {
+                None
+            };
+            self.check_guard()?;
+            Ok(proof)
+        })
     }
 
-    async fn validate_candidate_dataset_files(
-        &self,
-        validated: &mut ValidatedLanceManifest,
-        reference: &CatalogMetadataRef,
-        base_descriptor: Option<&LanceManifestDescriptorV1>,
+    fn validate_candidate_dataset_files<'a>(
+        &'a self,
+        validated: &'a mut ValidatedLanceManifest,
+        reference: &'a CatalogMetadataRef,
+        base_descriptor: Option<&'a LanceManifestDescriptorV1>,
         batch_numeric_eligible: Option<bool>,
-    ) -> Result<Option<CatalogRetirementValidation>, LanceManifestError> {
-        use lance_table::format::pb::transaction::Operation;
-        self.bind_manifest_file_identities(validated).await?;
-        let manifest_bytes = lance_table::format::pb::Manifest::from(validated.manifest()).encode_to_vec();
-        let _manifest_batch = self.objects.budget_batch(manifest_bytes.len() as u64)?;
-        let validation_handler = CandidateValidationHandler {
-            base: self.base_path(),
-            location: ManifestLocation {
-                version: validated.manifest().version,
-                path: Path::from(reference.object_key().as_str()),
-                size: Some(reference.content_length()),
-                naming_scheme: ManifestNamingScheme::V1,
-                e_tag: reference.etag().map(str::to_string),
-                identity: None,
-            },
-        };
-        // This private reader validates one exact candidate before Catalog publication.
-        // Always use a zero-capacity isolated Session so uncommitted/aborted CAS candidates
-        // never populate or poison process-shared metadata or index cache entries.
-        let candidate_session = self.numeric_proofs.isolated_session(&self.objects, &self.index);
-        let dataset = DatasetBuilder::from_uri(&self.uri)
-            .with_session(candidate_session)
-            .with_commit_handler(Arc::new(validation_handler))
-            .with_serialized_manifest(&manifest_bytes)
-            .map_err(|source| LanceManifestError::engine("bind candidate manifest", source))?
-            .load()
-            .await
-            .map_err(|source| LanceManifestError::engine("open candidate validation reader", source))?;
-        dataset
-            .validate()
-            .await
-            .map_err(|source| LanceManifestError::engine("validate Dataset files", source))?;
-
-        let (numeric_eligible, ann_partitions) = if validated.manifest().fragments.is_empty() {
-            (Some(true), None)
-        } else {
-            let ann_index = validated
-                .indices()
-                .iter()
-                .find(|index| index.name == super::files::ANN_INDEX_NAME);
-            let created_ann = match (ann_index, validated.transaction().and_then(|tx| tx.operation.as_ref())) {
-                (Some(ann_idx), Some(Operation::CreateIndex(create))) => create
-                    .new_indices
-                    .iter()
-                    .any(|item| item.uuid.as_ref().and_then(|id| uuid::Uuid::try_from(id).ok()) == Some(ann_idx.uuid)),
-                _ => false,
-            };
-            let ann_partitions = match ann_index {
-                None => None,
-                Some(ann_idx) if created_ann || base_descriptor.and_then(|desc| desc.ann_partitions).is_none() => {
-                    use lance::index::DatasetIndexInternalExt;
-                    let native = dataset
-                        .open_vector_index_from_metadata("vector", ann_idx, &lance_index::metrics::NoOpMetricsCollector)
-                        .await
-                        .map_err(|source| LanceManifestError::engine("validate ANN header", source))?;
-                    let partitions = native.total_partitions();
-                    if partitions == 0 {
-                        return Err(LanceManifestError::CorruptManifest {
-                            reason: "ANN partition count must be positive",
-                        });
-                    }
-                    u32::try_from(partitions).ok()
-                }
-                Some(_) => base_descriptor.and_then(|desc| desc.ann_partitions),
-            };
-            let base_eligible = base_descriptor.and_then(|desc| desc.numeric_eligible);
-            let numeric_eligible = match validated.transaction().and_then(|tx| tx.operation.as_ref()) {
-                Some(Operation::CreateIndex(_)) => match base_eligible {
-                    Some(true) => Some(true),
-                    _ if ann_index.is_some() => Some(
-                        dataset::numeric_eligibility(&dataset, &self.index, None)
-                            .await
-                            .map_err(|error| match error {
-                                DatasetError::Manifest(err) => err,
-                                DatasetError::Engine(err) => LanceManifestError::engine("check ANN numeric eligibility", err),
-                                other => LanceManifestError::Storage {
-                                    operation: "check ANN numeric eligibility",
-                                    source: Box::new(other),
-                                },
-                            })?
-                            .is_some(),
-                    ),
-                    _ => base_eligible,
+    ) -> BoxFuture<'a, Result<Option<CatalogRetirementValidation>, LanceManifestError>> {
+        Box::pin(async move {
+            use lance_table::format::pb::transaction::Operation;
+            self.bind_manifest_file_identities(validated).await?;
+            let manifest_bytes = lance_table::format::pb::Manifest::from(validated.manifest()).encode_to_vec();
+            let _manifest_batch = self.objects.budget_batch(manifest_bytes.len() as u64)?;
+            let validation_handler = CandidateValidationHandler {
+                base: self.base_path(),
+                location: ManifestLocation {
+                    version: validated.manifest().version,
+                    path: Path::from(reference.object_key().as_str()),
+                    size: Some(reference.content_length()),
+                    naming_scheme: ManifestNamingScheme::V1,
+                    e_tag: reference.etag().map(str::to_string),
+                    identity: None,
                 },
-                Some(Operation::Update(update)) => match batch_numeric_eligible {
-                    Some(false) => Some(false),
-                    Some(true) => match base_eligible {
-                        Some(true) => Some(true),
-                        Some(false) if update.updated_fragments.is_empty() && update.removed_fragment_ids.is_empty() => {
-                            Some(false)
+            };
+            // This private reader validates one exact candidate before Catalog publication.
+            // Always use a zero-capacity isolated Session so uncommitted/aborted CAS candidates
+            // never populate or poison process-shared metadata or index cache entries.
+            let candidate_session = self.numeric_proofs.isolated_session(&self.objects, &self.index);
+            let dataset = DatasetBuilder::from_uri(&self.uri)
+                .with_session(candidate_session)
+                .with_commit_handler(Arc::new(validation_handler))
+                .with_serialized_manifest(&manifest_bytes)
+                .map_err(|source| LanceManifestError::engine("bind candidate manifest", source))?
+                .load()
+                .await
+                .map_err(|source| LanceManifestError::engine("open candidate validation reader", source))?;
+            dataset
+                .validate()
+                .await
+                .map_err(|source| LanceManifestError::engine("validate Dataset files", source))?;
+
+            let (numeric_eligible, ann_partitions) = if validated.manifest().fragments.is_empty() {
+                (Some(true), None)
+            } else {
+                let ann_index = validated
+                    .indices()
+                    .iter()
+                    .find(|index| index.name == super::files::ANN_INDEX_NAME);
+                let created_ann = match (ann_index, validated.transaction().and_then(|tx| tx.operation.as_ref())) {
+                    (Some(ann_idx), Some(Operation::CreateIndex(create))) => create
+                        .new_indices
+                        .iter()
+                        .any(|item| item.uuid.as_ref().and_then(|id| uuid::Uuid::try_from(id).ok()) == Some(ann_idx.uuid)),
+                    _ => false,
+                };
+                let ann_partitions = match ann_index {
+                    None => None,
+                    Some(ann_idx) if created_ann || base_descriptor.and_then(|desc| desc.ann_partitions).is_none() => {
+                        use lance::index::DatasetIndexInternalExt;
+                        let native = dataset
+                            .open_vector_index_from_metadata("vector", ann_idx, &lance_index::metrics::NoOpMetricsCollector)
+                            .await
+                            .map_err(|source| LanceManifestError::engine("validate ANN header", source))?;
+                        let partitions = native.total_partitions();
+                        if partitions == 0 {
+                            return Err(LanceManifestError::CorruptManifest {
+                                reason: "ANN partition count must be positive",
+                            });
                         }
+                        u32::try_from(partitions).ok()
+                    }
+                    Some(_) => base_descriptor.and_then(|desc| desc.ann_partitions),
+                };
+                let base_eligible = base_descriptor.and_then(|desc| desc.numeric_eligible);
+                let numeric_eligible = match validated.transaction().and_then(|tx| tx.operation.as_ref()) {
+                    Some(Operation::CreateIndex(_)) => match base_eligible {
+                        Some(true) => Some(true),
+                        _ if ann_index.is_some() => Some(
+                            dataset::numeric_eligibility(&dataset, &self.index, None)
+                                .await
+                                .map_err(|error| match error {
+                                    DatasetError::Manifest(err) => err,
+                                    DatasetError::Engine(err) => LanceManifestError::engine("check ANN numeric eligibility", err),
+                                    other => LanceManifestError::Storage {
+                                        operation: "check ANN numeric eligibility",
+                                        source: Box::new(other),
+                                    },
+                                })?
+                                .is_some(),
+                        ),
+                        _ => base_eligible,
+                    },
+                    Some(Operation::Update(update)) => match batch_numeric_eligible {
+                        Some(false) => Some(false),
+                        Some(true) => match base_eligible {
+                            Some(true) => Some(true),
+                            Some(false) if update.updated_fragments.is_empty() && update.removed_fragment_ids.is_empty() => {
+                                Some(false)
+                            }
+                            _ => None,
+                        },
+                        None => Some(
+                            dataset::numeric_eligibility(&dataset, &self.index, None)
+                                .await
+                                .map_err(|error| match error {
+                                    DatasetError::Manifest(err) => err,
+                                    DatasetError::Engine(err) => {
+                                        LanceManifestError::engine("check update numeric eligibility", err)
+                                    }
+                                    other => LanceManifestError::Storage {
+                                        operation: "check update numeric eligibility",
+                                        source: Box::new(other),
+                                    },
+                                })?
+                                .is_some(),
+                        ),
+                    },
+                    Some(Operation::Delete(_)) => match base_eligible {
+                        Some(true) => Some(true),
                         _ => None,
                     },
-                    None => Some(
-                        dataset::numeric_eligibility(&dataset, &self.index, None)
-                            .await
-                            .map_err(|error| match error {
-                                DatasetError::Manifest(err) => err,
-                                DatasetError::Engine(err) => LanceManifestError::engine("check update numeric eligibility", err),
-                                other => LanceManifestError::Storage {
-                                    operation: "check update numeric eligibility",
-                                    source: Box::new(other),
-                                },
-                            })?
-                            .is_some(),
-                    ),
-                },
-                Some(Operation::Delete(_)) => match base_eligible {
-                    Some(true) => Some(true),
-                    _ => None,
-                },
-                Some(Operation::ReserveFragments(_) | Operation::Rewrite(_)) => base_eligible,
-                _ => base_eligible,
+                    Some(Operation::ReserveFragments(_) | Operation::Rewrite(_)) => base_eligible,
+                    _ => base_eligible,
+                };
+                (numeric_eligible, ann_partitions)
             };
-            (numeric_eligible, ann_partitions)
-        };
-        validated.set_ann_proof(numeric_eligible, ann_partitions);
+            validated.set_ann_proof(numeric_eligible, ann_partitions);
 
-        let proof = if let Some(guard) = &self.guard {
-            Some(
-                self.catalog
-                    .validate_vector_references_with_guard(guard, reference, &self.reference_identities(validated, reference)?)
-                    .await?,
-            )
-        } else {
-            None
-        };
-        self.check_guard()?;
-        Ok(proof)
+            let proof = if let Some(guard) = &self.guard {
+                Some(
+                    self.catalog
+                        .validate_vector_references_with_guard(
+                            guard,
+                            reference,
+                            &self.reference_identities(validated, reference)?,
+                        )
+                        .await?,
+                )
+            } else {
+                None
+            };
+            self.check_guard()?;
+            Ok(proof)
+        })
     }
 
     fn reference_identities(
@@ -1876,93 +1897,97 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
         Ok(identities)
     }
 
-    async fn resolve_staged_transaction(
-        &self,
-        manifest: &Manifest,
-        inline: Option<&Transaction>,
-    ) -> Result<Option<Transaction>, LanceManifestError> {
-        if let Some(transaction) = inline {
-            return Ok(Some(transaction.clone()));
-        }
-        let Some(name) = manifest.transaction_file.as_deref().filter(|name| !name.is_empty()) else {
-            return Ok(None);
-        };
-        let key = CatalogObjectKey::try_new(format!("{}_transactions/{name}", self.resource.dataset_prefix()))?;
-        let bytes = self
-            .objects
-            .read_data_bytes(&key, self.limits.max_manifest_bytes.get().max(64 * 1024 * 1024))
-            .await?;
-        let decoded =
-            lance_table::format::pb::Transaction::decode(bytes).map_err(|source| LanceManifestError::Protobuf { source })?;
-        Ok(Some(Transaction::from(decoded)))
+    fn resolve_staged_transaction<'a>(
+        &'a self,
+        manifest: &'a Manifest,
+        inline: Option<&'a Transaction>,
+    ) -> BoxFuture<'a, Result<Option<Transaction>, LanceManifestError>> {
+        Box::pin(async move {
+            if let Some(transaction) = inline {
+                return Ok(Some(transaction.clone()));
+            }
+            let Some(name) = manifest.transaction_file.as_deref().filter(|name| !name.is_empty()) else {
+                return Ok(None);
+            };
+            let key = CatalogObjectKey::try_new(format!("{}_transactions/{name}", self.resource.dataset_prefix()))?;
+            let bytes = self
+                .objects
+                .read_data_bytes(&key, self.limits.max_manifest_bytes.get().max(64 * 1024 * 1024))
+                .await?;
+            let decoded =
+                lance_table::format::pb::Transaction::decode(bytes).map_err(|source| LanceManifestError::Protobuf { source })?;
+            Ok(Some(Transaction::from(decoded)))
+        })
     }
 
-    async fn prepare_manifest(
-        &self,
-        request: &ManifestPrepareRequest,
-        manifest: &mut Manifest,
+    fn prepare_manifest<'a>(
+        &'a self,
+        request: &'a ManifestPrepareRequest,
+        manifest: &'a mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
         transaction: Option<Transaction>,
         batch_numeric_eligible: Option<bool>,
         writer: ManifestWriter,
-    ) -> Result<PreparedCatalogCommit, LanceManifestError> {
-        self.check_request(request)?;
-        let expected_version = self.successor_version(request)?;
-        if manifest.version != expected_version {
-            return Err(LanceManifestError::VersionMismatch {
-                expected: expected_version,
-                actual: manifest.version,
-            });
-        }
-        let base_descriptor = request
-            .parts
-            .expected_head
-            .format_descriptor()
-            .map(|descriptor| self.descriptor(descriptor))
-            .transpose()?;
-        let staged_transaction = self.resolve_staged_transaction(manifest, transaction.as_ref()).await?;
-        if let Some(staged) = staged_transaction.as_ref() {
-            self.validate_maintenance_base(request, manifest, indices.as_deref().unwrap_or_default(), staged)
-                .await?;
-        }
-        let bytes = self
-            .objects
-            .budget_bytes(encode_manifest(manifest, indices, transaction, writer).await?)?;
-        let key = CatalogObjectKey::try_new(format!(
-            "{}_versions/{}/{}.manifest",
-            self.resource.dataset_prefix(),
-            request.parts.commit_id.as_str(),
-            expected_version
-        ))?;
-        let reference = self.objects.prepare_candidate(&key, bytes.clone()).await?;
-        let object = self.objects.read_exact(&reference).await?;
-        if object.data.as_slice() != bytes.as_ref() {
-            return Err(LanceManifestError::DigestMismatch);
-        }
-        let mut validated = ValidatedLanceManifest::read_bound(
-            object.into_bytes(),
-            &reference,
-            &self.resource,
-            &request.index,
-            expected_version,
-            self.limits.max_manifest_bytes.get(),
-        )
-        .await?;
-        let proof = self
-            .validate_candidate_dataset_files(&mut validated, &reference, base_descriptor.as_ref(), batch_numeric_eligible)
-            .await?;
-        validated.retain_format_version(
-            request
+    ) -> BoxFuture<'a, Result<PreparedCatalogCommit, LanceManifestError>> {
+        Box::pin(async move {
+            self.check_request(request)?;
+            let expected_version = self.successor_version(request)?;
+            if manifest.version != expected_version {
+                return Err(LanceManifestError::VersionMismatch {
+                    expected: expected_version,
+                    actual: manifest.version,
+                });
+            }
+            let base_descriptor = request
                 .parts
                 .expected_head
                 .format_descriptor()
-                .map_or(1, CatalogFormatDescriptor::format_version),
-        );
-        let prepared = validated.into_prepared(clone_parts(&request.parts), &request.index, reference)?;
-        Ok(if let Some(proof) = proof {
-            prepared.with_retirement_validation(proof)?
-        } else {
-            prepared
+                .map(|descriptor| self.descriptor(descriptor))
+                .transpose()?;
+            let staged_transaction = self.resolve_staged_transaction(manifest, transaction.as_ref()).await?;
+            if let Some(staged) = staged_transaction.as_ref() {
+                self.validate_maintenance_base(request, manifest, indices.as_deref().unwrap_or_default(), staged)
+                    .await?;
+            }
+            let bytes = self
+                .objects
+                .budget_bytes(encode_manifest(manifest, indices, transaction, writer).await?)?;
+            let key = CatalogObjectKey::try_new(format!(
+                "{}_versions/{}/{}.manifest",
+                self.resource.dataset_prefix(),
+                request.parts.commit_id.as_str(),
+                expected_version
+            ))?;
+            let reference = self.objects.prepare_candidate(&key, bytes.clone()).await?;
+            let object = self.objects.read_exact(&reference).await?;
+            if object.data.as_slice() != bytes.as_ref() {
+                return Err(LanceManifestError::DigestMismatch);
+            }
+            let mut validated = ValidatedLanceManifest::read_bound(
+                object.into_bytes(),
+                &reference,
+                &self.resource,
+                &request.index,
+                expected_version,
+                self.limits.max_manifest_bytes.get(),
+            )
+            .await?;
+            let proof = self
+                .validate_candidate_dataset_files(&mut validated, &reference, base_descriptor.as_ref(), batch_numeric_eligible)
+                .await?;
+            validated.retain_format_version(
+                request
+                    .parts
+                    .expected_head
+                    .format_descriptor()
+                    .map_or(1, CatalogFormatDescriptor::format_version),
+            );
+            let prepared = validated.into_prepared(clone_parts(&request.parts), &request.index, reference)?;
+            Ok(if let Some(proof) = proof {
+                prepared.with_retirement_validation(proof)?
+            } else {
+                prepared
+            })
         })
     }
 
@@ -2061,144 +2086,148 @@ impl<B: TableCatalogObjectBackend> fmt::Debug for CatalogCommitHandler<B> {
 }
 
 impl<B: TableCatalogObjectBackend> CatalogCommitHandler<B> {
-    async fn locations(
-        &self,
-        base: &Path,
+    fn locations<'a>(
+        &'a self,
+        base: &'a Path,
         descending: bool,
         since: Option<u64>,
-    ) -> Result<Vec<ManifestLocation>, LanceManifestError> {
-        self.adapter.check_base(base)?;
-        let mut locations = Vec::new();
-        for (reference, descriptor) in self.adapter.committed_versions().await? {
-            let location = self.adapter.location(&reference, &descriptor)?;
-            if since.is_none_or(|version| location.version > version) {
-                locations.push(location);
+    ) -> BoxFuture<'a, Result<Vec<ManifestLocation>, LanceManifestError>> {
+        Box::pin(async move {
+            self.adapter.check_base(base)?;
+            let mut locations = Vec::new();
+            for (reference, descriptor) in self.adapter.committed_versions().await? {
+                let location = self.adapter.location(&reference, &descriptor)?;
+                if since.is_none_or(|version| location.version > version) {
+                    locations.push(location);
+                }
             }
-        }
-        if descending {
-            locations.sort_by_key(|location| std::cmp::Reverse(location.version));
-        }
-        Ok(locations)
+            if descending {
+                locations.sort_by_key(|location| std::cmp::Reverse(location.version));
+            }
+            Ok(locations)
+        })
     }
 
-    async fn publish(
-        &self,
-        manifest: &mut Manifest,
+    fn publish<'a>(
+        &'a self,
+        manifest: &'a mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
-        base: &Path,
+        base: &'a Path,
         writer: ManifestWriter,
         transaction: Option<Transaction>,
-    ) -> Result<ManifestLocation, CommitError> {
-        self.adapter.check_base(base).map_err(to_commit_error)?;
-        let request = self.attempt.as_ref().ok_or_else(|| {
-            CommitError::OtherError(lance_core::Error::not_supported("read-only handler has no bound commit attempt"))
-        })?;
-        let prepared = self
-            .adapter
-            .prepare_manifest(request, manifest, indices, transaction, self.batch_numeric_eligible, writer)
-            .await
-            .map_err(to_commit_error)?;
-        let reference = prepared.candidate_metadata().clone();
-        let descriptor = prepared.format_descriptor().clone();
-        let decoded_descriptor = self.adapter.descriptor(&descriptor).map_err(to_commit_error)?;
-        self.adapter.check_guard().map_err(to_commit_error)?;
-        if self.adapter.objects.has_maintenance_control() {
-            let authorizer = self.adapter.maintenance_publication.as_ref().ok_or_else(|| {
-                to_commit_error(LanceManifestError::ResourceMismatch {
-                    reason: "maintenance publication requires current write authorization",
-                })
+    ) -> BoxFuture<'a, Result<ManifestLocation, CommitError>> {
+        Box::pin(async move {
+            self.adapter.check_base(base).map_err(to_commit_error)?;
+            let request = self.attempt.as_ref().ok_or_else(|| {
+                CommitError::OtherError(lance_core::Error::not_supported("read-only handler has no bound commit attempt"))
             })?;
-            authorizer
-                .authorize(&self.adapter.resource, &reference)
+            let prepared = self
+                .adapter
+                .prepare_manifest(request, manifest, indices, transaction, self.batch_numeric_eligible, writer)
                 .await
                 .map_err(to_commit_error)?;
+            let reference = prepared.candidate_metadata().clone();
+            let descriptor = prepared.format_descriptor().clone();
+            let decoded_descriptor = self.adapter.descriptor(&descriptor).map_err(to_commit_error)?;
             self.adapter.check_guard().map_err(to_commit_error)?;
-        }
-        #[cfg(test)]
-        if self.adapter.guard.is_some()
-            && !self.adapter.objects.has_maintenance_control()
-            && matches!(prepared.operation(), "put-vectors" | "delete-vectors")
-            && let Some(probe) = crate::vector::fault_test::hit(
-                self.adapter.objects.fault_instance_id(),
-                &self.adapter.resource,
-                crate::vector::fault_test::FaultPoint::SdkCandidatePrepared,
-            )
-        {
-            let adapter = LanceManifestAdapter {
-                inner: self.adapter.clone(),
-            };
-            let references = match adapter
-                .collect_gc_reference_roots(vec![(reference.clone(), descriptor.clone())], ReferenceClosure::SdkFaultReceipt)
-                .await
-            {
-                Ok(references) => references,
-                Err(error) => {
-                    probe.observation_failed();
-                    return Err(to_commit_error(error));
-                }
-            };
-            probe
-                .fail_sdk_candidate(&prepared, manifest.version, references)
-                .map_err(|source| {
-                    to_commit_error(LanceManifestError::Storage {
-                        operation: "observe SDK candidate before Catalog publication",
-                        source: Box::new(source),
+            if self.adapter.objects.has_maintenance_control() {
+                let authorizer = self.adapter.maintenance_publication.as_ref().ok_or_else(|| {
+                    to_commit_error(LanceManifestError::ResourceMismatch {
+                        reason: "maintenance publication requires current write authorization",
                     })
                 })?;
-        }
-        let result = if let Some(guard) = &self.adapter.guard {
-            let definition = self.adapter.definition.as_ref().ok_or_else(|| {
-                to_commit_error(LanceManifestError::ResourceMismatch {
-                    reason: "guarded Dataset adapter has no Index definition",
+                authorizer
+                    .authorize(&self.adapter.resource, &reference)
+                    .await
+                    .map_err(to_commit_error)?;
+                self.adapter.check_guard().map_err(to_commit_error)?;
+            }
+            #[cfg(test)]
+            if self.adapter.guard.is_some()
+                && !self.adapter.objects.has_maintenance_control()
+                && matches!(prepared.operation(), "put-vectors" | "delete-vectors")
+                && let Some(probe) = crate::vector::fault_test::hit(
+                    self.adapter.objects.fault_instance_id(),
+                    &self.adapter.resource,
+                    crate::vector::fault_test::FaultPoint::SdkCandidatePrepared,
+                )
+            {
+                let adapter = LanceManifestAdapter {
+                    inner: self.adapter.clone(),
+                };
+                let references = match adapter
+                    .collect_gc_reference_roots(vec![(reference.clone(), descriptor.clone())], ReferenceClosure::SdkFaultReceipt)
+                    .await
+                {
+                    Ok(references) => references,
+                    Err(error) => {
+                        probe.observation_failed();
+                        return Err(to_commit_error(error));
+                    }
+                };
+                probe
+                    .fail_sdk_candidate(&prepared, manifest.version, references)
+                    .map_err(|source| {
+                        to_commit_error(LanceManifestError::Storage {
+                            operation: "observe SDK candidate before Catalog publication",
+                            source: Box::new(source),
+                        })
+                    })?;
+            }
+            let result = if let Some(guard) = &self.adapter.guard {
+                let definition = self.adapter.definition.as_ref().ok_or_else(|| {
+                    to_commit_error(LanceManifestError::ResourceMismatch {
+                        reason: "guarded Dataset adapter has no Index definition",
+                    })
+                })?;
+                self.adapter
+                    .catalog
+                    .commit_vector_prepared_with_guard(guard, prepared, definition)
+                    .await
+                    .map_err(|source| to_commit_error(source.into()))?
+            } else {
+                self.adapter
+                    .catalog
+                    .commit_prepared(prepared)
+                    .await
+                    .map_err(|source| to_commit_error(source.into()))?
+            };
+            if self.adapter.guard.is_some() {
+                let record = crate::table_catalog::VectorMaintenanceHeadV1::from_catalog_entry(&result.table)
+                    .map_err(|source| to_commit_error(source.into()))?;
+                let _ = self.published_record.set(record);
+            }
+            let published_head = crate::table_catalog::CatalogExpectedHead::from_entry(
+                &result.table,
+                Some(reference.clone()),
+                Some(descriptor.clone()),
+            )
+            .map_err(|source| to_commit_error(source.into()))?;
+            if self.published_head.set(published_head.clone()).is_err() && self.published_head.get() != Some(&published_head) {
+                return Err(to_commit_error(LanceManifestError::ReferenceMismatch {
+                    reason: "one stage produced competing Catalog heads",
+                }));
+            }
+            let _ = self
+                .published_ann_proof
+                .set((decoded_descriptor.numeric_eligible, decoded_descriptor.ann_partitions));
+            let location = self.adapter.location(&reference, &descriptor).map_err(to_commit_error)?;
+            let info = CommittedManifestInfo {
+                reference,
+                manifest_version: location.version,
+                index: self.adapter.index.clone(),
+            };
+            if let Err(repeated) = self.published.set(info)
+                && self.published.get().is_none_or(|previous| {
+                    previous.reference != repeated.reference || previous.manifest_version != repeated.manifest_version
                 })
-            })?;
-            self.adapter
-                .catalog
-                .commit_vector_prepared_with_guard(guard, prepared, definition)
-                .await
-                .map_err(|source| to_commit_error(source.into()))?
-        } else {
-            self.adapter
-                .catalog
-                .commit_prepared(prepared)
-                .await
-                .map_err(|source| to_commit_error(source.into()))?
-        };
-        if self.adapter.guard.is_some() {
-            let record = crate::table_catalog::VectorMaintenanceHeadV1::from_catalog_entry(&result.table)
-                .map_err(|source| to_commit_error(source.into()))?;
-            let _ = self.published_record.set(record);
-        }
-        let published_head = crate::table_catalog::CatalogExpectedHead::from_entry(
-            &result.table,
-            Some(reference.clone()),
-            Some(descriptor.clone()),
-        )
-        .map_err(|source| to_commit_error(source.into()))?;
-        if self.published_head.set(published_head.clone()).is_err() && self.published_head.get() != Some(&published_head) {
-            return Err(to_commit_error(LanceManifestError::ReferenceMismatch {
-                reason: "one stage produced competing Catalog heads",
-            }));
-        }
-        let _ = self
-            .published_ann_proof
-            .set((decoded_descriptor.numeric_eligible, decoded_descriptor.ann_partitions));
-        let location = self.adapter.location(&reference, &descriptor).map_err(to_commit_error)?;
-        let info = CommittedManifestInfo {
-            reference,
-            manifest_version: location.version,
-            index: self.adapter.index.clone(),
-        };
-        if let Err(repeated) = self.published.set(info)
-            && self.published.get().is_none_or(|previous| {
-                previous.reference != repeated.reference || previous.manifest_version != repeated.manifest_version
-            })
-        {
-            return Err(to_commit_error(LanceManifestError::ReferenceMismatch {
-                reason: "one commit attempt published competing results",
-            }));
-        }
-        Ok(location)
+            {
+                return Err(to_commit_error(LanceManifestError::ReferenceMismatch {
+                    reason: "one commit attempt published competing results",
+                }));
+            }
+            Ok(location)
+        })
     }
 }
 
@@ -2523,20 +2552,22 @@ impl<B: TableCatalogObjectBackend> CompactionCommitHandler<B> {
         self.rewrite.get().unwrap_or(&self.reserve)
     }
 
-    async fn check_head(&self) -> lance_core::Result<()> {
-        self.control
-            .check_admission()
-            .map_err(|error| lance_core::Error::prerequisite_failed(error.to_string()))?;
-        let handler = self.active();
-        let expected = handler
-            .attempt
-            .as_ref()
-            .ok_or_else(|| lance_core::Error::prerequisite_failed("compaction stage has no bound request"))?;
-        let head = handler.adapter.head().await.map_err(to_engine_error)?;
-        if head.expected_head() != expected.parts.expected_head {
-            return Err(lance_core::Error::prerequisite_failed("compaction Catalog head changed"));
-        }
-        Ok(())
+    fn check_head(&self) -> BoxFuture<'_, lance_core::Result<()>> {
+        Box::pin(async move {
+            self.control
+                .check_admission()
+                .map_err(|error| lance_core::Error::prerequisite_failed(error.to_string()))?;
+            let handler = self.active();
+            let expected = handler
+                .attempt
+                .as_ref()
+                .ok_or_else(|| lance_core::Error::prerequisite_failed("compaction stage has no bound request"))?;
+            let head = handler.adapter.head().await.map_err(to_engine_error)?;
+            if head.expected_head() != expected.parts.expected_head {
+                return Err(lance_core::Error::prerequisite_failed("compaction Catalog head changed"));
+            }
+            Ok(())
+        })
     }
 }
 
@@ -2704,270 +2735,267 @@ impl<B: TableCatalogObjectBackend> CommitHandler for CompactionCommitHandler<B> 
 }
 
 impl<B: TableCatalogObjectBackend> AdapterState<B> {
-    async fn validate_maintenance_base(
-        &self,
-        request: &ManifestPrepareRequest,
-        candidate: &Manifest,
-        indices: &[IndexMetadata],
-        transaction: &Transaction,
-    ) -> Result<(), LanceManifestError> {
-        use lance_table::transaction::Operation;
-        let transaction = lance_table::transaction::Transaction::try_from(transaction.as_pb().clone())
-            .map_err(|source| LanceManifestError::engine("decode maintenance transaction", source))?;
-        if !matches!(
-            transaction.operation,
-            Operation::CreateIndex { .. } | Operation::ReserveFragments { .. } | Operation::Rewrite { .. }
-        ) {
-            return Ok(());
-        }
-        let expected = &request.parts.expected_head;
-        let base = self
-            .validate_reference(
-                expected.metadata().ok_or(LanceManifestError::ReferenceMismatch {
-                    reason: "maintenance base is absent",
-                })?,
-                expected.format_descriptor().ok_or(LanceManifestError::ReferenceMismatch {
-                    reason: "maintenance descriptor is absent",
-                })?,
-            )
-            .await?;
-        if candidate.schema != base.manifest().schema
-            || candidate.table_metadata != base.manifest().table_metadata
-            || candidate.config != base.manifest().config
-            || candidate.data_storage_format != base.manifest().data_storage_format
-        {
-            return Err(LanceManifestError::ReferenceMismatch {
-                reason: "maintenance changed schema, binding or configuration",
-            });
-        }
-        super::files::validate_indices(indices, candidate, &self.index)?;
-        match &transaction.operation {
-            Operation::CreateIndex {
-                new_indices,
-                removed_indices,
-            } => {
-                let mut expected_final: Vec<IndexMetadata> = base
-                    .indices()
-                    .iter()
-                    .filter(|existing| {
-                        !removed_indices.iter().any(|removed| removed.uuid == existing.uuid)
-                            && !new_indices.iter().any(|created| created.uuid == existing.uuid)
-                    })
-                    .cloned()
-                    .collect();
-                expected_final.extend(new_indices.iter().cloned());
-                if transaction.read_version != base.manifest().version
-                    || candidate.fragments != base.manifest().fragments
-                    || candidate.max_fragment_id != base.manifest().max_fragment_id
-                    || new_indices.is_empty()
-                    || !(1..=2).contains(&indices.len())
-                    || removed_indices
+    fn validate_maintenance_base<'a>(
+        &'a self,
+        request: &'a ManifestPrepareRequest,
+        candidate: &'a Manifest,
+        indices: &'a [IndexMetadata],
+        transaction: &'a Transaction,
+    ) -> BoxFuture<'a, Result<(), LanceManifestError>> {
+        Box::pin(async move {
+            use lance_table::transaction::Operation;
+            let transaction = lance_table::transaction::Transaction::try_from(transaction.as_pb().clone())
+                .map_err(|source| LanceManifestError::engine("decode maintenance transaction", source))?;
+            if !matches!(
+                transaction.operation,
+                Operation::CreateIndex { .. } | Operation::ReserveFragments { .. } | Operation::Rewrite { .. }
+            ) {
+                return Ok(());
+            }
+            let expected = &request.parts.expected_head;
+            let base = self
+                .validate_reference(
+                    expected.metadata().ok_or(LanceManifestError::ReferenceMismatch {
+                        reason: "maintenance base is absent",
+                    })?,
+                    expected.format_descriptor().ok_or(LanceManifestError::ReferenceMismatch {
+                        reason: "maintenance descriptor is absent",
+                    })?,
+                )
+                .await?;
+            if candidate.schema != base.manifest().schema
+                || candidate.table_metadata != base.manifest().table_metadata
+                || candidate.config != base.manifest().config
+                || candidate.data_storage_format != base.manifest().data_storage_format
+            {
+                return Err(LanceManifestError::ReferenceMismatch {
+                    reason: "maintenance changed schema, binding or configuration",
+                });
+            }
+            super::files::validate_indices(indices, candidate, &self.index)?;
+            match &transaction.operation {
+                Operation::CreateIndex {
+                    new_indices,
+                    removed_indices,
+                } => {
+                    let mut expected_final: Vec<IndexMetadata> = base
+                        .indices()
                         .iter()
-                        .any(|removed| !base.indices().iter().any(|existing| existing == removed))
-                    || !persisted_indices_match(&expected_final, indices)
-                {
-                    return Err(LanceManifestError::ReferenceMismatch {
-                        reason: "index transaction differs from its complete computation base",
-                    });
-                }
-                for created in new_indices {
-                    let current =
-                        indices
+                        .filter(|existing| {
+                            !removed_indices.iter().any(|removed| removed.uuid == existing.uuid)
+                                && !new_indices.iter().any(|created| created.uuid == existing.uuid)
+                        })
+                        .cloned()
+                        .collect();
+                    expected_final.extend(new_indices.iter().cloned());
+                    if transaction.read_version != base.manifest().version
+                        || candidate.fragments != base.manifest().fragments
+                        || candidate.max_fragment_id != base.manifest().max_fragment_id
+                        || new_indices.is_empty()
+                        || !(1..=2).contains(&indices.len())
+                        || removed_indices
                             .iter()
-                            .find(|index| index.uuid == created.uuid)
-                            .ok_or(LanceManifestError::ReferenceMismatch {
-                                reason: "created index is absent from manifest",
-                            })?;
-                    let coverage = current
-                        .fragment_bitmap
-                        .as_ref()
-                        .ok_or(LanceManifestError::ReferenceMismatch {
-                            reason: "index coverage absent",
-                        })?;
-                    if current.dataset_version != transaction.read_version
-                        || coverage.len() != base.manifest().fragments.len() as u64
-                        || base
-                            .manifest()
-                            .fragments
-                            .iter()
-                            .any(|fragment| !coverage.contains(fragment.id as u32))
+                            .any(|removed| !base.indices().iter().any(|existing| existing == removed))
+                        || !persisted_indices_match(&expected_final, indices)
                     {
                         return Err(LanceManifestError::ReferenceMismatch {
-                            reason: "index coverage differs from the exact indexed snapshot",
+                            reason: "index transaction differs from its complete computation base",
                         });
                     }
-                }
-            }
-            Operation::ReserveFragments { num_fragments } => {
-                if transaction.read_version != base.manifest().version
-                    || candidate.fragments != base.manifest().fragments
-                    || indices != base.indices()
-                    || base.manifest().max_fragment_id.unwrap_or(0).checked_add(*num_fragments) != candidate.max_fragment_id
-                {
-                    return Err(LanceManifestError::ReferenceMismatch {
-                        reason: "fragment reservation changed the computation base",
-                    });
-                }
-            }
-            Operation::Rewrite { .. } => {
-                let Some(reservation) = base.transaction() else {
-                    return Err(LanceManifestError::ReferenceMismatch {
-                        reason: "rewrite has no committed reservation",
-                    });
-                };
-                let Some(lance_table::format::pb::transaction::Operation::ReserveFragments(reservation_count)) =
-                    &reservation.operation
-                else {
-                    return Err(LanceManifestError::ReferenceMismatch {
-                        reason: "rewrite predecessor is not a reservation",
-                    });
-                };
-                if transaction.read_version != reservation.read_version
-                    || transaction.read_version.checked_add(2) != Some(candidate.version)
-                    || candidate.max_fragment_id != base.manifest().max_fragment_id
-                {
-                    return Err(LanceManifestError::ReferenceMismatch {
-                        reason: "rewrite changed the original read version or reservation",
-                    });
-                }
-                let (original_reference, original_descriptor) = self.committed_version(transaction.read_version).await?;
-                let original = self.validate_reference(&original_reference, &original_descriptor).await?;
-                let proto = lance_table::format::pb::Transaction::try_from(&transaction)
-                    .map_err(|source| LanceManifestError::engine("encode maintenance transaction", source))?;
-                let Some(lance_table::format::pb::transaction::Operation::Rewrite(rewrite)) = proto.operation else {
-                    return Err(LanceManifestError::CorruptManifest {
-                        reason: "rewrite encoding differs",
-                    });
-                };
-                let old_max = original.manifest().max_fragment_id.unwrap_or(0);
-                let mut removed = std::collections::BTreeSet::new();
-                let mut added = std::collections::BTreeSet::new();
-                for group in &rewrite.groups {
-                    for old in &group.old_fragments {
-                        if !removed.insert(old.id)
-                            || !original
+                    for created in new_indices {
+                        let current = indices.iter().find(|index| index.uuid == created.uuid).ok_or(
+                            LanceManifestError::ReferenceMismatch {
+                                reason: "created index is absent from manifest",
+                            },
+                        )?;
+                        let coverage = current
+                            .fragment_bitmap
+                            .as_ref()
+                            .ok_or(LanceManifestError::ReferenceMismatch {
+                                reason: "index coverage absent",
+                            })?;
+                        if current.dataset_version != transaction.read_version
+                            || coverage.len() != base.manifest().fragments.len() as u64
+                            || base
                                 .manifest()
                                 .fragments
                                 .iter()
-                                .any(|fragment| lance_table::format::pb::DataFragment::from(fragment) == *old)
+                                .any(|fragment| !coverage.contains(fragment.id as u32))
                         {
                             return Err(LanceManifestError::ReferenceMismatch {
-                                reason: "rewrite source differs from original snapshot",
-                            });
-                        }
-                    }
-                    for new in &group.new_fragments {
-                        if !added.insert(new.id)
-                            || new.id <= u64::from(old_max)
-                            || new.id > u64::from(candidate.max_fragment_id.unwrap_or(0))
-                        {
-                            return Err(LanceManifestError::ReferenceMismatch {
-                                reason: "rewrite output is outside its reservation",
+                                reason: "index coverage differs from the exact indexed snapshot",
                             });
                         }
                     }
                 }
-                if added.len() as u64 != u64::from(reservation_count.num_fragments) {
-                    return Err(LanceManifestError::ReferenceMismatch {
-                        reason: "rewrite output count differs from reservation",
-                    });
-                }
-                let expected = original
-                    .manifest()
-                    .fragments
-                    .iter()
-                    .filter(|fragment| !removed.contains(&fragment.id));
-                if expected
-                    .clone()
-                    .any(|fragment| !candidate.fragments.iter().any(|current| current == fragment))
-                    || candidate.fragments.len() != expected.count() + added.len()
-                {
-                    return Err(LanceManifestError::ReferenceMismatch {
-                        reason: "rewrite changed surviving fragments",
-                    });
-                }
-                if indices.len() != original.indices().len() || rewrite.rewritten_indices.len() > indices.len() {
-                    return Err(LanceManifestError::ReferenceMismatch {
-                        reason: "rewrite changed the logical index set",
-                    });
-                }
-                for previous in original.indices() {
-                    let remap = rewrite
-                        .rewritten_indices
-                        .iter()
-                        .find(|remap| remap.old_id.as_ref().and_then(|id| uuid::Uuid::try_from(id).ok()) == Some(previous.uuid));
-                    let expected_id = remap
-                        .map(|remap| remap.new_id.as_ref().and_then(|id| uuid::Uuid::try_from(id).ok()))
-                        .unwrap_or(Some(previous.uuid))
-                        .ok_or(LanceManifestError::ReferenceMismatch {
-                            reason: "rewrite remap identity is absent",
-                        })?;
-                    let current =
-                        indices
-                            .iter()
-                            .find(|index| index.uuid == expected_id)
-                            .ok_or(LanceManifestError::ReferenceMismatch {
-                                reason: "rewritten index is absent",
-                            })?;
-                    if current.name != previous.name
-                        || current.fields != previous.fields
-                        || current.index_version != previous.index_version
-                        || current.index_details != previous.index_details
+                Operation::ReserveFragments { num_fragments } => {
+                    if transaction.read_version != base.manifest().version
+                        || candidate.fragments != base.manifest().fragments
+                        || indices != base.indices()
+                        || base.manifest().max_fragment_id.unwrap_or(0).checked_add(*num_fragments) != candidate.max_fragment_id
                     {
                         return Err(LanceManifestError::ReferenceMismatch {
-                            reason: "rewrite changed index parameters",
-                        });
-                    }
-                    if let Some(remap) = remap {
-                        let file_table = current.files.as_ref().ok_or(LanceManifestError::ReferenceMismatch {
-                            reason: "rewritten index file table absent",
-                        })?;
-                        if remap.new_index_files.len() != file_table.len()
-                            || remap.new_index_files.iter().any(|file| {
-                                !file_table
-                                    .iter()
-                                    .any(|current| current.path == file.path && current.size_bytes == file.size_bytes)
-                            })
-                        {
-                            return Err(LanceManifestError::ReferenceMismatch {
-                                reason: "rewrite index file table differs",
-                            });
-                        }
-                        let mut coverage = previous
-                            .fragment_bitmap
-                            .clone()
-                            .ok_or(LanceManifestError::ReferenceMismatch {
-                                reason: "original coverage absent",
-                            })?;
-                        for group in &rewrite.groups {
-                            if group
-                                .old_fragments
-                                .iter()
-                                .any(|fragment| coverage.contains(fragment.id as u32))
-                            {
-                                for old in &group.old_fragments {
-                                    coverage.remove(old.id as u32);
-                                }
-                                for new in &group.new_fragments {
-                                    coverage.insert(new.id as u32);
-                                }
-                            }
-                        }
-                        if current.fragment_bitmap.as_ref() != Some(&coverage) {
-                            return Err(LanceManifestError::ReferenceMismatch {
-                                reason: "remapped coverage differs from rewrite",
-                            });
-                        }
-                    } else if current != previous {
-                        return Err(LanceManifestError::ReferenceMismatch {
-                            reason: "unchanged index differs from original",
+                            reason: "fragment reservation changed the computation base",
                         });
                     }
                 }
+                Operation::Rewrite { .. } => {
+                    let Some(reservation) = base.transaction() else {
+                        return Err(LanceManifestError::ReferenceMismatch {
+                            reason: "rewrite has no committed reservation",
+                        });
+                    };
+                    let Some(lance_table::format::pb::transaction::Operation::ReserveFragments(reservation_count)) =
+                        &reservation.operation
+                    else {
+                        return Err(LanceManifestError::ReferenceMismatch {
+                            reason: "rewrite predecessor is not a reservation",
+                        });
+                    };
+                    if transaction.read_version != reservation.read_version
+                        || transaction.read_version.checked_add(2) != Some(candidate.version)
+                        || candidate.max_fragment_id != base.manifest().max_fragment_id
+                    {
+                        return Err(LanceManifestError::ReferenceMismatch {
+                            reason: "rewrite changed the original read version or reservation",
+                        });
+                    }
+                    let (original_reference, original_descriptor) = self.committed_version(transaction.read_version).await?;
+                    let original = self.validate_reference(&original_reference, &original_descriptor).await?;
+                    let proto = lance_table::format::pb::Transaction::try_from(&transaction)
+                        .map_err(|source| LanceManifestError::engine("encode maintenance transaction", source))?;
+                    let Some(lance_table::format::pb::transaction::Operation::Rewrite(rewrite)) = proto.operation else {
+                        return Err(LanceManifestError::CorruptManifest {
+                            reason: "rewrite encoding differs",
+                        });
+                    };
+                    let old_max = original.manifest().max_fragment_id.unwrap_or(0);
+                    let mut removed = std::collections::BTreeSet::new();
+                    let mut added = std::collections::BTreeSet::new();
+                    for group in &rewrite.groups {
+                        for old in &group.old_fragments {
+                            if !removed.insert(old.id)
+                                || !original
+                                    .manifest()
+                                    .fragments
+                                    .iter()
+                                    .any(|fragment| lance_table::format::pb::DataFragment::from(fragment) == *old)
+                            {
+                                return Err(LanceManifestError::ReferenceMismatch {
+                                    reason: "rewrite source differs from original snapshot",
+                                });
+                            }
+                        }
+                        for new in &group.new_fragments {
+                            if !added.insert(new.id)
+                                || new.id <= u64::from(old_max)
+                                || new.id > u64::from(candidate.max_fragment_id.unwrap_or(0))
+                            {
+                                return Err(LanceManifestError::ReferenceMismatch {
+                                    reason: "rewrite output is outside its reservation",
+                                });
+                            }
+                        }
+                    }
+                    if added.len() as u64 != u64::from(reservation_count.num_fragments) {
+                        return Err(LanceManifestError::ReferenceMismatch {
+                            reason: "rewrite output count differs from reservation",
+                        });
+                    }
+                    let expected = original
+                        .manifest()
+                        .fragments
+                        .iter()
+                        .filter(|fragment| !removed.contains(&fragment.id));
+                    if expected
+                        .clone()
+                        .any(|fragment| !candidate.fragments.iter().any(|current| current == fragment))
+                        || candidate.fragments.len() != expected.count() + added.len()
+                    {
+                        return Err(LanceManifestError::ReferenceMismatch {
+                            reason: "rewrite changed surviving fragments",
+                        });
+                    }
+                    if indices.len() != original.indices().len() || rewrite.rewritten_indices.len() > indices.len() {
+                        return Err(LanceManifestError::ReferenceMismatch {
+                            reason: "rewrite changed the logical index set",
+                        });
+                    }
+                    for previous in original.indices() {
+                        let remap = rewrite.rewritten_indices.iter().find(|remap| {
+                            remap.old_id.as_ref().and_then(|id| uuid::Uuid::try_from(id).ok()) == Some(previous.uuid)
+                        });
+                        let expected_id = remap
+                            .map(|remap| remap.new_id.as_ref().and_then(|id| uuid::Uuid::try_from(id).ok()))
+                            .unwrap_or(Some(previous.uuid))
+                            .ok_or(LanceManifestError::ReferenceMismatch {
+                                reason: "rewrite remap identity is absent",
+                            })?;
+                        let current = indices.iter().find(|index| index.uuid == expected_id).ok_or(
+                            LanceManifestError::ReferenceMismatch {
+                                reason: "rewritten index is absent",
+                            },
+                        )?;
+                        if current.name != previous.name
+                            || current.fields != previous.fields
+                            || current.index_version != previous.index_version
+                            || current.index_details != previous.index_details
+                        {
+                            return Err(LanceManifestError::ReferenceMismatch {
+                                reason: "rewrite changed index parameters",
+                            });
+                        }
+                        if let Some(remap) = remap {
+                            let file_table = current.files.as_ref().ok_or(LanceManifestError::ReferenceMismatch {
+                                reason: "rewritten index file table absent",
+                            })?;
+                            if remap.new_index_files.len() != file_table.len()
+                                || remap.new_index_files.iter().any(|file| {
+                                    !file_table
+                                        .iter()
+                                        .any(|current| current.path == file.path && current.size_bytes == file.size_bytes)
+                                })
+                            {
+                                return Err(LanceManifestError::ReferenceMismatch {
+                                    reason: "rewrite index file table differs",
+                                });
+                            }
+                            let mut coverage = previous
+                                .fragment_bitmap
+                                .clone()
+                                .ok_or(LanceManifestError::ReferenceMismatch {
+                                    reason: "original coverage absent",
+                                })?;
+                            for group in &rewrite.groups {
+                                if group
+                                    .old_fragments
+                                    .iter()
+                                    .any(|fragment| coverage.contains(fragment.id as u32))
+                                {
+                                    for old in &group.old_fragments {
+                                        coverage.remove(old.id as u32);
+                                    }
+                                    for new in &group.new_fragments {
+                                        coverage.insert(new.id as u32);
+                                    }
+                                }
+                            }
+                            if current.fragment_bitmap.as_ref() != Some(&coverage) {
+                                return Err(LanceManifestError::ReferenceMismatch {
+                                    reason: "remapped coverage differs from rewrite",
+                                });
+                            }
+                        } else if current != previous {
+                            return Err(LanceManifestError::ReferenceMismatch {
+                                reason: "unchanged index differs from original",
+                            });
+                        }
+                    }
+                }
+                _ => {}
             }
-            _ => {}
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 
@@ -3164,65 +3192,75 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
         })
     }
 
-    async fn maintenance_no_work(
-        &self,
-        work: &crate::table_catalog::VectorMaintenanceWork,
+    fn maintenance_no_work<'a>(
+        &'a self,
+        work: &'a crate::table_catalog::VectorMaintenanceWork,
         reason: crate::table_catalog::VectorMaintenanceNoWorkReason,
-    ) -> Result<crate::table_catalog::VectorMaintenanceExecutionOutcome, crate::table_catalog::VectorMaintenanceExecutionError>
-    {
-        use crate::table_catalog::*;
-        let guard = self
-            .inner
-            .guard
-            .as_ref()
-            .ok_or_else(|| TableCatalogStoreError::Invalid("maintenance guard is absent".into()))?;
-        let observed = self.inner.catalog.read_vector_maintenance_resource_with_guard(guard).await?;
-        if observed.head() != work.snapshot().job().input().base_head().as_ref() {
-            return Ok(VectorMaintenanceExecutionOutcome::Unknown {
-                reason: VectorMaintenanceFailureCode::ResourceChanged,
-            });
-        }
-        Ok(VectorMaintenanceExecutionOutcome::NoWork {
-            observed: Box::new(observed),
-            reason,
+    ) -> BoxFuture<
+        'a,
+        Result<crate::table_catalog::VectorMaintenanceExecutionOutcome, crate::table_catalog::VectorMaintenanceExecutionError>,
+    > {
+        Box::pin(async move {
+            use crate::table_catalog::*;
+            let guard = self
+                .inner
+                .guard
+                .as_ref()
+                .ok_or_else(|| TableCatalogStoreError::Invalid("maintenance guard is absent".into()))?;
+            let observed = self.inner.catalog.read_vector_maintenance_resource_with_guard(guard).await?;
+            if observed.head() != work.snapshot().job().input().base_head().as_ref() {
+                return Ok(VectorMaintenanceExecutionOutcome::Unknown {
+                    reason: VectorMaintenanceFailureCode::ResourceChanged,
+                });
+            }
+            Ok(VectorMaintenanceExecutionOutcome::NoWork {
+                observed: Box::new(observed),
+                reason,
+            })
         })
     }
 
-    async fn maintenance_stage_result(
-        &self,
-        work: &crate::table_catalog::VectorMaintenanceWork,
-        control: &crate::table_catalog::VectorMaintenanceControl,
-        stage: &str,
+    fn maintenance_stage_result<'a>(
+        &'a self,
+        work: &'a crate::table_catalog::VectorMaintenanceWork,
+        control: &'a crate::table_catalog::VectorMaintenanceControl,
+        stage: &'a str,
         expected: crate::table_catalog::VectorMaintenanceHeadV1,
-        handler: &CatalogCommitHandler<B>,
-    ) -> Result<crate::table_catalog::VectorMaintenanceStageResultV1, crate::table_catalog::VectorMaintenanceExecutionError> {
-        use crate::table_catalog::*;
-        let published = handler
-            .published
-            .get()
-            .ok_or_else(|| TableCatalogStoreError::Invalid("stage returned without publication".into()))?;
-        let (log, reference) = self
-            .inner
-            .catalog
-            .read_vector_maintenance_stage_commit(control.dispatch_guard()?, work.snapshot(), stage)
-            .await?
-            .ok_or_else(|| TableCatalogStoreError::Unavailable("published stage log is absent".into()))?;
-        if log.status != CommitLogStatus::Committed || log.new_metadata_location != published.reference.object_key().as_str() {
-            return Err(TableCatalogStoreError::Unavailable("stage log does not prove the publication".into()).into());
-        }
-        let reference = self
-            .inner
-            .catalog
-            .copy_vector_maintenance_source_with_guard(control.dispatch_guard()?, &reference)
-            .await?;
-        Ok(VectorMaintenanceStageResultV1::try_new(
-            stage.to_owned(),
-            vector_maintenance_stage_commit_id(*work.snapshot().job().job_id(), *work.snapshot().job().attempt(), stage)?,
-            Some(expected),
-            Some((&published.reference).into()),
-            VectorMaintenanceStageOutcome::Committed,
-            Some((&reference).into()),
-        )?)
+        handler: &'a CatalogCommitHandler<B>,
+    ) -> BoxFuture<
+        'a,
+        Result<crate::table_catalog::VectorMaintenanceStageResultV1, crate::table_catalog::VectorMaintenanceExecutionError>,
+    > {
+        Box::pin(async move {
+            use crate::table_catalog::*;
+            let published = handler
+                .published
+                .get()
+                .ok_or_else(|| TableCatalogStoreError::Invalid("stage returned without publication".into()))?;
+            let (log, reference) = self
+                .inner
+                .catalog
+                .read_vector_maintenance_stage_commit(control.dispatch_guard()?, work.snapshot(), stage)
+                .await?
+                .ok_or_else(|| TableCatalogStoreError::Unavailable("published stage log is absent".into()))?;
+            if log.status != CommitLogStatus::Committed || log.new_metadata_location != published.reference.object_key().as_str()
+            {
+                return Err(TableCatalogStoreError::Unavailable("stage log does not prove the publication".into()).into());
+            }
+            let reference = self
+                .inner
+                .catalog
+                .copy_vector_maintenance_source_with_guard(control.dispatch_guard()?, &reference)
+                .await?;
+            Ok(VectorMaintenanceStageResultV1::try_new(
+                stage.to_owned(),
+                vector_maintenance_stage_commit_id(*work.snapshot().job().job_id(), *work.snapshot().job().attempt(), stage)?,
+                Some(expected),
+                Some((&published.reference).into()),
+                VectorMaintenanceStageOutcome::Committed,
+                Some((&reference).into()),
+            )?)
+        })
     }
 }
 
@@ -3304,101 +3342,103 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
         .boxed()
     }
 
-    async fn collect_gc_reference_roots(
-        &self,
+    fn collect_gc_reference_roots<'a>(
+        &'a self,
         roots: Vec<(CatalogMetadataRef, CatalogFormatDescriptor)>,
         purpose: ReferenceClosure,
-    ) -> Result<Vec<CatalogMetadataRef>, LanceManifestError> {
-        let max_references = crate::table_catalog::VECTOR_RETIREMENT_MAX_REFERENCES;
-        if roots.len() > max_references {
-            return Err(LanceManifestError::ReadLimitExceeded {
-                length: roots.len() as u64,
-                limit: max_references as u64,
-            });
-        }
-        let mut closure = BTreeMap::<String, CatalogMetadataRef>::new();
-        let mut roots = VecDeque::from(roots);
-        let mut first = true;
-        while let Some((reference, descriptor)) = roots.pop_front() {
-            let validated = self
-                .inner
-                .validate_reference_with_gc_limit(&reference, &descriptor, Some(max_references))
-                .await?;
-            if purpose != ReferenceClosure::Committed && first {
-                first = false;
-                if let Some(transaction) = validated.transaction().filter(|transaction| transaction.read_version > 0) {
-                    let mut required = vec![transaction.read_version];
-                    if matches!(transaction.operation, Some(lance_table::format::pb::transaction::Operation::Rewrite(_))) {
-                        required.push(validated.manifest().version - 1);
-                    }
-                    let guard = self.inner.guard.as_ref().ok_or(LanceManifestError::ResourceMismatch {
-                        reason: "candidate evidence requires a real Catalog guard",
-                    })?;
-                    let history = self.inner.catalog.read_vector_maintenance_history_with_guard(guard).await?;
-                    for version in required {
-                        let mut found = None;
-                        for previous in &history {
-                            if self.inner.descriptor(previous.format_descriptor())?.manifest_version() == version {
-                                if found.is_some() {
-                                    return Err(LanceManifestError::ReferenceMismatch {
-                                        reason: "candidate source has competing committed manifests",
-                                    });
-                                }
-                                found = Some((previous.metadata().clone(), previous.format_descriptor().clone()));
-                            }
+    ) -> BoxFuture<'a, Result<Vec<CatalogMetadataRef>, LanceManifestError>> {
+        Box::pin(async move {
+            let max_references = crate::table_catalog::VECTOR_RETIREMENT_MAX_REFERENCES;
+            if roots.len() > max_references {
+                return Err(LanceManifestError::ReadLimitExceeded {
+                    length: roots.len() as u64,
+                    limit: max_references as u64,
+                });
+            }
+            let mut closure = BTreeMap::<String, CatalogMetadataRef>::new();
+            let mut roots = VecDeque::from(roots);
+            let mut first = true;
+            while let Some((reference, descriptor)) = roots.pop_front() {
+                let validated = self
+                    .inner
+                    .validate_reference_with_gc_limit(&reference, &descriptor, Some(max_references))
+                    .await?;
+                if purpose != ReferenceClosure::Committed && first {
+                    first = false;
+                    if let Some(transaction) = validated.transaction().filter(|transaction| transaction.read_version > 0) {
+                        let mut required = vec![transaction.read_version];
+                        if matches!(transaction.operation, Some(lance_table::format::pb::transaction::Operation::Rewrite(_))) {
+                            required.push(validated.manifest().version - 1);
                         }
-                        roots.push_back(found.ok_or(LanceManifestError::VersionNotCommitted { version })?);
+                        let guard = self.inner.guard.as_ref().ok_or(LanceManifestError::ResourceMismatch {
+                            reason: "candidate evidence requires a real Catalog guard",
+                        })?;
+                        let history = self.inner.catalog.read_vector_maintenance_history_with_guard(guard).await?;
+                        for version in required {
+                            let mut found = None;
+                            for previous in &history {
+                                if self.inner.descriptor(previous.format_descriptor())?.manifest_version() == version {
+                                    if found.is_some() {
+                                        return Err(LanceManifestError::ReferenceMismatch {
+                                            reason: "candidate source has competing committed manifests",
+                                        });
+                                    }
+                                    found = Some((previous.metadata().clone(), previous.format_descriptor().clone()));
+                                }
+                            }
+                            roots.push_back(found.ok_or(LanceManifestError::VersionNotCommitted { version })?);
+                        }
                     }
                 }
-            }
-            let mut files = super::files::manifest_objects(validated.manifest(), &self.inner.resource)?;
-            files.extend(super::files::index_references(validated.indices(), &self.inner.resource)?);
-            let mut unhashed = Vec::with_capacity(files.len());
-            for file in files {
-                if let Some(previous) = closure.get(file.key.as_str()) {
-                    let identity = self.inner.objects.bound_data_identity(&file.key)?;
-                    let metadata = self.inner.objects.bound_data_metadata(&file.key)?;
-                    if previous.body_revision() != Some(identity.body_revision())
-                        || previous.content_length() != metadata.size
-                        || previous.etag() != metadata.etag.as_deref()
-                    {
-                        return Err(LanceManifestError::ReferenceMismatch {
-                            reason: "reference closure has competing object identities",
-                        });
+                let mut files = super::files::manifest_objects(validated.manifest(), &self.inner.resource)?;
+                files.extend(super::files::index_references(validated.indices(), &self.inner.resource)?);
+                let mut unhashed = Vec::with_capacity(files.len());
+                for file in files {
+                    if let Some(previous) = closure.get(file.key.as_str()) {
+                        let identity = self.inner.objects.bound_data_identity(&file.key)?;
+                        let metadata = self.inner.objects.bound_data_metadata(&file.key)?;
+                        if previous.body_revision() != Some(identity.body_revision())
+                            || previous.content_length() != metadata.size
+                            || previous.etag() != metadata.etag.as_deref()
+                        {
+                            return Err(LanceManifestError::ReferenceMismatch {
+                                reason: "reference closure has competing object identities",
+                            });
+                        }
+                    } else {
+                        unhashed.push(file);
                     }
-                } else {
-                    unhashed.push(file);
+                }
+                let references = stream::iter(unhashed)
+                    .map(|file| async move {
+                        #[cfg(test)]
+                        if purpose == ReferenceClosure::SdkFaultReceipt {
+                            return self.inner.objects.sdk_receipt_data_reference(&file.key).await;
+                        }
+                        self.inner.objects.gc_data_reference(&file.key)
+                    })
+                    .buffer_unordered(self.inner.limits.max_concurrent_reads.get());
+                futures::pin_mut!(references);
+                insert_closure_reference(&mut closure, reference)?;
+                while let Some(reference) = references.next().await {
+                    insert_closure_reference(&mut closure, reference?)?;
                 }
             }
-            let references = stream::iter(unhashed)
-                .map(|file| async move {
-                    #[cfg(test)]
-                    if purpose == ReferenceClosure::SdkFaultReceipt {
-                        return self.inner.objects.sdk_receipt_data_reference(&file.key).await;
-                    }
-                    self.inner.objects.gc_data_reference(&file.key)
-                })
-                .buffer_unordered(self.inner.limits.max_concurrent_reads.get());
-            futures::pin_mut!(references);
-            insert_closure_reference(&mut closure, reference)?;
-            while let Some(reference) = references.next().await {
-                insert_closure_reference(&mut closure, reference?)?;
+            let closure = closure.into_values().collect::<Vec<_>>();
+            let records = closure
+                .iter()
+                .map(crate::table_catalog::CatalogMetadataRefRecordV1::from)
+                .collect::<Vec<_>>();
+            let length = serde_json::to_vec(&records)?.len() as u64;
+            if length > 64 * 1024 * 1024 {
+                return Err(LanceManifestError::ReadLimitExceeded {
+                    length,
+                    limit: 64 * 1024 * 1024,
+                });
             }
-        }
-        let closure = closure.into_values().collect::<Vec<_>>();
-        let records = closure
-            .iter()
-            .map(crate::table_catalog::CatalogMetadataRefRecordV1::from)
-            .collect::<Vec<_>>();
-        let length = serde_json::to_vec(&records)?.len() as u64;
-        if length > 64 * 1024 * 1024 {
-            return Err(LanceManifestError::ReadLimitExceeded {
-                length,
-                limit: 64 * 1024 * 1024,
-            });
-        }
-        self.inner.check_guard()?;
-        Ok(closure)
+            self.inner.check_guard()?;
+            Ok(closure)
+        })
     }
 
     /// Validate an exact Catalog log candidate, including mutations that preserve the Dataset head.
@@ -3616,36 +3656,39 @@ fn bounded_compaction_range(
     Ok(None)
 }
 
-pub(super) async fn plan_bounded_compaction_task(
+pub(super) fn plan_bounded_compaction_task(
     dataset: &Dataset,
-) -> Result<Option<lance::dataset::optimize::CompactionTask>, crate::table_catalog::VectorMaintenanceExecutionError> {
-    use crate::table_catalog::{VectorMaintenanceBudgetError, VectorMaintenanceExecutionError};
-    let options = dataset::compaction_options();
-    for fragment in dataset.get_fragments() {
-        compaction_fragment_cost(fragment.metadata()).map_err(maintenance_execution_error)?;
-    }
-    let unconstrained = lance::dataset::optimize::CompactionOptions {
-        max_source_fragments: None,
-        max_source_rows: None,
-        max_source_bytes: None,
-        ..options.clone()
-    };
-    let unconstrained_plan = lance::dataset::optimize::plan_compaction(dataset, &unconstrained)
-        .await
-        .map_err(maintenance_execution_error)?;
-    let had_candidate_tasks = unconstrained_plan.num_tasks() > 0;
-    for mut task in unconstrained_plan.compaction_tasks() {
-        if let Some(range) = bounded_compaction_range(&task.task.fragments, &options).map_err(maintenance_execution_error)? {
-            task.task.fragments.truncate(range.end);
-            task.task.fragments.drain(..range.start);
-            task.options = options;
-            return Ok(Some(task));
+) -> BoxFuture<'_, Result<Option<lance::dataset::optimize::CompactionTask>, crate::table_catalog::VectorMaintenanceExecutionError>>
+{
+    Box::pin(async move {
+        use crate::table_catalog::{VectorMaintenanceBudgetError, VectorMaintenanceExecutionError};
+        let options = dataset::compaction_options();
+        for fragment in dataset.get_fragments() {
+            compaction_fragment_cost(fragment.metadata()).map_err(maintenance_execution_error)?;
         }
-    }
-    if had_candidate_tasks {
-        return Err(VectorMaintenanceExecutionError::Budget(VectorMaintenanceBudgetError::Unavailable));
-    }
-    Ok(None)
+        let unconstrained = lance::dataset::optimize::CompactionOptions {
+            max_source_fragments: None,
+            max_source_rows: None,
+            max_source_bytes: None,
+            ..options.clone()
+        };
+        let unconstrained_plan = lance::dataset::optimize::plan_compaction(dataset, &unconstrained)
+            .await
+            .map_err(maintenance_execution_error)?;
+        let had_candidate_tasks = unconstrained_plan.num_tasks() > 0;
+        for mut task in unconstrained_plan.compaction_tasks() {
+            if let Some(range) = bounded_compaction_range(&task.task.fragments, &options).map_err(maintenance_execution_error)? {
+                task.task.fragments.truncate(range.end);
+                task.task.fragments.drain(..range.start);
+                task.options = options;
+                return Ok(Some(task));
+            }
+        }
+        if had_candidate_tasks {
+            return Err(VectorMaintenanceExecutionError::Budget(VectorMaintenanceBudgetError::Unavailable));
+        }
+        Ok(None)
+    })
 }
 
 impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {

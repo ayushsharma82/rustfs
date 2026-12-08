@@ -214,32 +214,34 @@ fn site_replicator_service_account_policy() -> S3Result<Policy> {
 ///   replica `PUT` of an SSE-KMS object against the key it resolves to. `kms:Decrypt` is deliberately absent:
 ///   replication never reads through this account, and granting it would let a read proxied to a peer return
 ///   an SSE-KMS object to a caller who holds no `kms:Decrypt` of their own.
-async fn site_replicator_policy_is_current(policy: Option<&Policy>) -> bool {
-    let Some(policy) = policy else {
-        return false;
-    };
-    let groups: Option<Vec<String>> = None;
-    let claims = HashMap::new();
-    let conditions = HashMap::new();
-    let force_delete = rustfs_policy::policy::Args {
-        account: SITE_REPLICATOR_SERVICE_ACCOUNT,
-        groups: &groups,
-        action: Action::S3Action(rustfs_policy::policy::action::S3Action::ForceDeleteObjectAction),
-        conditions: &conditions,
-        is_owner: false,
-        claims: &claims,
-        deny_only: false,
-        bucket: "bucket",
-        object: "prefix/",
-    };
-    // KMS call-site contract: the key identifier travels in `object` with `bucket` empty.
-    let generate_data_key = rustfs_policy::policy::Args {
-        action: Action::KmsAction(rustfs_policy::policy::action::KmsAction::GenerateDataKeyAction),
-        bucket: "",
-        object: "any-key",
-        ..force_delete
-    };
-    policy.is_allowed(&force_delete).await && policy.is_allowed(&generate_data_key).await
+fn site_replicator_policy_is_current(policy: Option<&Policy>) -> BoxFuture<'_, bool> {
+    Box::pin(async move {
+        let Some(policy) = policy else {
+            return false;
+        };
+        let groups: Option<Vec<String>> = None;
+        let claims = HashMap::new();
+        let conditions = HashMap::new();
+        let force_delete = rustfs_policy::policy::Args {
+            account: SITE_REPLICATOR_SERVICE_ACCOUNT,
+            groups: &groups,
+            action: Action::S3Action(rustfs_policy::policy::action::S3Action::ForceDeleteObjectAction),
+            conditions: &conditions,
+            is_owner: false,
+            claims: &claims,
+            deny_only: false,
+            bucket: "bucket",
+            object: "prefix/",
+        };
+        // KMS call-site contract: the key identifier travels in `object` with `bucket` empty.
+        let generate_data_key = rustfs_policy::policy::Args {
+            action: Action::KmsAction(rustfs_policy::policy::action::KmsAction::GenerateDataKeyAction),
+            bucket: "",
+            object: "any-key",
+            ..force_delete
+        };
+        policy.is_allowed(&force_delete).await && policy.is_allowed(&generate_data_key).await
+    })
 }
 
 // Lock order: lifecycle -> bucket-mutation admission -> per-bucket mutation
@@ -761,13 +763,15 @@ fn read_plain_admin_body(mut input: Body) -> BoxFuture<'static, S3Result<Vec<u8>
     .boxed()
 }
 
-async fn read_site_replication_json<T: DeserializeOwned>(
+fn read_site_replication_json<'a, T: DeserializeOwned + 'a>(
     req: AdminRequest,
-    secret_key: &str,
+    secret_key: &'a str,
     compat_encrypted: bool,
-) -> S3Result<T> {
-    let body = read_site_replication_body(req, secret_key, compat_encrypted).await?;
-    parse_site_replication_json(&body)
+) -> BoxFuture<'a, S3Result<T>> {
+    Box::pin(async move {
+        let body = read_site_replication_body(req, secret_key, compat_encrypted).await?;
+        parse_site_replication_json(&body)
+    })
 }
 
 fn read_site_replication_body<'a>(
@@ -1165,52 +1169,57 @@ fn add_preflight_info_from_sr_info(
     })
 }
 
-async fn local_add_preflight_info(
-    state: &SiteReplicationState,
-    local_peer: &PeerInfo,
-    local_site: &PeerSite,
-) -> S3Result<SiteReplicationAddPreflightInfo> {
-    add_preflight_info_from_sr_info(local_site, build_sr_info(state, local_peer).await?, local_idp_settings())
+fn local_add_preflight_info<'a>(
+    state: &'a SiteReplicationState,
+    local_peer: &'a PeerInfo,
+    local_site: &'a PeerSite,
+) -> BoxFuture<'a, S3Result<SiteReplicationAddPreflightInfo>> {
+    Box::pin(
+        async move { add_preflight_info_from_sr_info(local_site, build_sr_info(state, local_peer).await?, local_idp_settings()) },
+    )
 }
 
-async fn remote_add_preflight_info(site: &PeerSite) -> S3Result<SiteReplicationAddPreflightInfo> {
-    let connection = PeerConnection::try_from(site)?;
-    let client = site_replication_client_for(&connection).await?;
-    let info_body = PeerAdminRequest::get(&connection, "/rustfs/admin/v3/site-replication/metainfo", &site.access_key)
-        .with_client(&client)
-        .send_get(&site.secret_key)
-        .await?;
-    let info: SRInfo = serde_json::from_slice(&info_body).map_err(|e| {
-        S3Error::with_message(
-            S3ErrorCode::InvalidRequest,
-            format!("invalid site replication metainfo from `{}`: {e}", site.endpoint),
-        )
-    })?;
-    if info.deployment_id.is_empty() {
-        // The peer will be tracked under a locally derived fallback ID
-        // (deployment_id_for_endpoint) instead of its real deployment ID.
-        warn!(
-            event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-            component = LOG_COMPONENT_ADMIN,
-            subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-            result = "peer_deployment_id_missing",
-            peer_endpoint = %site.endpoint,
-            "admin site replication state"
-        );
-    }
+fn remote_add_preflight_info(site: &PeerSite) -> BoxFuture<'_, S3Result<SiteReplicationAddPreflightInfo>> {
+    Box::pin(async move {
+        let connection = PeerConnection::try_from(site)?;
+        let client = site_replication_client_for(&connection).await?;
+        let info_body = PeerAdminRequest::get(&connection, "/rustfs/admin/v3/site-replication/metainfo", &site.access_key)
+            .with_client(&client)
+            .send_get(&site.secret_key)
+            .await?;
+        let info: SRInfo = serde_json::from_slice(&info_body).map_err(|e| {
+            S3Error::with_message(
+                S3ErrorCode::InvalidRequest,
+                format!("invalid site replication metainfo from `{}`: {e}", site.endpoint),
+            )
+        })?;
+        if info.deployment_id.is_empty() {
+            // The peer will be tracked under a locally derived fallback ID
+            // (deployment_id_for_endpoint) instead of its real deployment ID.
+            warn!(
+                event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                component = LOG_COMPONENT_ADMIN,
+                subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                result = "peer_deployment_id_missing",
+                peer_endpoint = %site.endpoint,
+                "admin site replication state"
+            );
+        }
 
-    let idp_body = PeerAdminRequest::get(&connection, "/rustfs/admin/v3/site-replication/peer/idp-settings", &site.access_key)
-        .with_client(&client)
-        .send_get(&site.secret_key)
-        .await?;
-    let idp_settings: IDPSettings = serde_json::from_slice(&idp_body).map_err(|e| {
-        S3Error::with_message(
-            S3ErrorCode::InvalidRequest,
-            format!("invalid site replication IDP settings from `{}`: {e}", site.endpoint),
-        )
-    })?;
+        let idp_body =
+            PeerAdminRequest::get(&connection, "/rustfs/admin/v3/site-replication/peer/idp-settings", &site.access_key)
+                .with_client(&client)
+                .send_get(&site.secret_key)
+                .await?;
+        let idp_settings: IDPSettings = serde_json::from_slice(&idp_body).map_err(|e| {
+            S3Error::with_message(
+                S3ErrorCode::InvalidRequest,
+                format!("invalid site replication IDP settings from `{}`: {e}", site.endpoint),
+            )
+        })?;
 
-    add_preflight_info_from_sr_info(site, info, idp_settings)
+        add_preflight_info_from_sr_info(site, info, idp_settings)
+    })
 }
 
 /// Preflight every site in an add request while the lifecycle lock is held.
@@ -1703,53 +1712,60 @@ fn bucket_target_matches_configured_peer(target: &BucketTarget, state: &SiteRepl
 /// Returns `None` unless every matching target agrees on the secret: disagreement means at
 /// least one was written by something other than this site's own reconciliation, and picking
 /// either would be a guess.
-async fn site_replicator_secret_from_bucket_targets(access_key: &str, state: &SiteReplicationState) -> Option<String> {
-    let store = current_object_store_handle()?;
-    let buckets = store.list_bucket(&BucketOptions::default()).await.ok()?;
-    let mut recovered: Option<String> = None;
+fn site_replicator_secret_from_bucket_targets<'a>(
+    access_key: &'a str,
+    state: &'a SiteReplicationState,
+) -> BoxFuture<'a, Option<String>> {
+    Box::pin(async move {
+        let store = current_object_store_handle()?;
+        let buckets = store.list_bucket(&BucketOptions::default()).await.ok()?;
+        let mut recovered: Option<String> = None;
 
-    for bucket in buckets {
-        if crate::admin::storage_api::bucket::metadata::BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket.name) {
-            continue;
-        }
-        let Ok(targets) = metadata_sys::list_bucket_targets(&bucket.name).await else {
-            continue;
-        };
-        for target in targets.targets {
-            if target.target_type != BucketTargetType::ReplicationService
-                || !bucket_target_matches_configured_peer(&target, state)
-            {
+        for bucket in buckets {
+            if crate::admin::storage_api::bucket::metadata::BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket.name) {
                 continue;
             }
-            let Some(credentials) = target.credentials.as_ref() else {
+            let Ok(targets) = metadata_sys::list_bucket_targets(&bucket.name).await else {
                 continue;
             };
-            if credentials.access_key != access_key || credentials.secret_key.is_empty() {
-                continue;
-            }
-            match &recovered {
-                Some(seen) if seen != &credentials.secret_key => return None,
-                Some(_) => {}
-                None => recovered = Some(credentials.secret_key.clone()),
+            for target in targets.targets {
+                if target.target_type != BucketTargetType::ReplicationService
+                    || !bucket_target_matches_configured_peer(&target, state)
+                {
+                    continue;
+                }
+                let Some(credentials) = target.credentials.as_ref() else {
+                    continue;
+                };
+                if credentials.access_key != access_key || credentials.secret_key.is_empty() {
+                    continue;
+                }
+                match &recovered {
+                    Some(seen) if seen != &credentials.secret_key => return None,
+                    Some(_) => {}
+                    None => recovered = Some(credentials.secret_key.clone()),
+                }
             }
         }
-    }
 
-    recovered
+        recovered
+    })
 }
 
 /// Whether the parent recorded in site-replication state can actually back a service account.
 ///
 /// Repairing against a parent that does not exist would produce an account no policy path can
 /// resolve, so a missing parent means "leave the current binding alone and report it".
-async fn site_replicator_parent_is_usable(parent: &str) -> bool {
-    if rustfs_iam::is_root_access_key(parent) {
-        return true;
-    }
-    match current_iam_handle() {
-        Some(iam_sys) => iam_sys.get_user_info(parent).await.is_ok(),
-        None => false,
-    }
+fn site_replicator_parent_is_usable(parent: &str) -> BoxFuture<'_, bool> {
+    Box::pin(async move {
+        if rustfs_iam::is_root_access_key(parent) {
+            return true;
+        }
+        match current_iam_handle() {
+            Some(iam_sys) => iam_sys.get_user_info(parent).await.is_ok(),
+            None => false,
+        }
+    })
 }
 
 /// Whether an IAM lookup failure means the account is absent or unreadable, as opposed to a
@@ -2010,22 +2026,24 @@ fn reconcile_site_replication_buckets() -> BoxFuture<'static, S3Result<()>> {
 /// (`SiteReplicationEditHandler`), so a tick landing between them would rewrite the targets
 /// from the stale endpoint. The pending marker in the persisted state closes that window.
 /// Skipping costs nothing — the timer comes back.
-async fn site_replication_reconcile_prerequisites_ready() -> bool {
-    if current_iam_handle().is_none() || current_object_store_handle().is_none() {
-        return false;
-    }
-    if let Err(err) = migrate_collapsed_retry_queue_paths().await {
-        warn!(
-            event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-            component = LOG_COMPONENT_ADMIN,
-            subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-            result = "retry_queue_migration_failed",
-            error = ?err,
-            "admin site replication state"
-        );
-        return false;
-    }
-    true
+fn site_replication_reconcile_prerequisites_ready() -> BoxFuture<'static, bool> {
+    Box::pin(async move {
+        if current_iam_handle().is_none() || current_object_store_handle().is_none() {
+            return false;
+        }
+        if let Err(err) = migrate_collapsed_retry_queue_paths().await {
+            warn!(
+                event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                component = LOG_COMPONENT_ADMIN,
+                subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                result = "retry_queue_migration_failed",
+                error = ?err,
+                "admin site replication state"
+            );
+            return false;
+        }
+        true
+    })
 }
 
 fn reconcile_site_replication_retry_drain() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
@@ -2142,51 +2160,53 @@ fn reconcile_site_replication_wiring() -> std::pin::Pin<Box<dyn std::future::Fut
     })
 }
 
-async fn send_site_replication_bootstrap_plan(
-    peer: &PeerInfo,
-    service_account_access_key: &str,
-    service_account_secret_key: &str,
-    plan: &SiteReplicationBootstrapPlan,
-) -> S3Result<()> {
-    let transport = PeerTransport::for_runtime_peer(peer).await?;
-    for item in &plan.iam_items {
-        PeerAdminRequest::put(
-            &transport.connection,
-            "/rustfs/admin/v3/site-replication/peer/iam-item",
-            service_account_access_key,
-        )
-        .with_client(&transport.client)
-        .send_with_retry_event(peer, service_account_secret_key, item)
-        .await?;
-    }
-
-    let empty = serde_json::json!({});
-    for path in &plan.bucket_make_ops {
-        PeerAdminRequest::put(&transport.connection, path, service_account_access_key)
+fn send_site_replication_bootstrap_plan<'a>(
+    peer: &'a PeerInfo,
+    service_account_access_key: &'a str,
+    service_account_secret_key: &'a str,
+    plan: &'a SiteReplicationBootstrapPlan,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let transport = PeerTransport::for_runtime_peer(peer).await?;
+        for item in &plan.iam_items {
+            PeerAdminRequest::put(
+                &transport.connection,
+                "/rustfs/admin/v3/site-replication/peer/iam-item",
+                service_account_access_key,
+            )
             .with_client(&transport.client)
-            .send_with_retry_event(peer, service_account_secret_key, &empty)
+            .send_with_retry_event(peer, service_account_secret_key, item)
             .await?;
-    }
+        }
 
-    for item in &plan.bucket_items {
-        PeerAdminRequest::put(
-            &transport.connection,
-            "/rustfs/admin/v3/site-replication/peer/bucket-meta",
-            service_account_access_key,
-        )
-        .with_client(&transport.client)
-        .send_with_retry_event(peer, service_account_secret_key, item)
-        .await?;
-    }
+        let empty = serde_json::json!({});
+        for path in &plan.bucket_make_ops {
+            PeerAdminRequest::put(&transport.connection, path, service_account_access_key)
+                .with_client(&transport.client)
+                .send_with_retry_event(peer, service_account_secret_key, &empty)
+                .await?;
+        }
 
-    for path in &plan.bucket_configure_ops {
-        PeerAdminRequest::put(&transport.connection, path, service_account_access_key)
+        for item in &plan.bucket_items {
+            PeerAdminRequest::put(
+                &transport.connection,
+                "/rustfs/admin/v3/site-replication/peer/bucket-meta",
+                service_account_access_key,
+            )
             .with_client(&transport.client)
-            .send_with_retry_event(peer, service_account_secret_key, &empty)
+            .send_with_retry_event(peer, service_account_secret_key, item)
             .await?;
-    }
+        }
 
-    Ok(())
+        for path in &plan.bucket_configure_ops {
+            PeerAdminRequest::put(&transport.connection, path, service_account_access_key)
+                .with_client(&transport.client)
+                .send_with_retry_event(peer, service_account_secret_key, &empty)
+                .await?;
+        }
+
+        Ok(())
+    })
 }
 
 fn bootstrap_existing_metadata_after_add<'a>(
@@ -2366,24 +2386,26 @@ fn filter_sr_info(mut info: SRInfo, opts: &SRStatusOptions) -> SRInfo {
 ///
 /// An endpoint the heartbeat has never seen (no replication target points at
 /// it yet) yields zero downtime rather than a fabricated outage.
-async fn peer_health_metric(endpoint: &str, reachable: bool) -> (i64, Option<OffsetDateTime>) {
-    let fallback = (0, reachable.then(OffsetDateTime::now_utc));
+fn peer_health_metric(endpoint: &str, reachable: bool) -> BoxFuture<'_, (i64, Option<OffsetDateTime>)> {
+    Box::pin(async move {
+        let fallback = (0, reachable.then(OffsetDateTime::now_utc));
 
-    let Ok(url) = Url::parse(endpoint) else {
-        return fallback;
-    };
-    let Some(health) = BucketTargetSys::get().endpoint_health(&url).await else {
-        return fallback;
-    };
+        let Ok(url) = Url::parse(endpoint) else {
+            return fallback;
+        };
+        let Some(health) = BucketTargetSys::get().endpoint_health(&url).await else {
+            return fallback;
+        };
 
-    let total_downtime_ns = i64::try_from(health.offline_duration.as_nanos()).unwrap_or(i64::MAX);
-    let last_online = if reachable {
-        Some(OffsetDateTime::now_utc())
-    } else {
-        health.last_online
-    };
+        let total_downtime_ns = i64::try_from(health.offline_duration.as_nanos()).unwrap_or(i64::MAX);
+        let last_online = if reachable {
+            Some(OffsetDateTime::now_utc())
+        } else {
+            health.last_online
+        };
 
-    (total_downtime_ns, last_online)
+        (total_downtime_ns, last_online)
+    })
 }
 
 /// Assemble one peer's metric entry from already-resolved inputs.
@@ -2436,85 +2458,87 @@ fn site_failure_stats(node: &crate::storage::storage_api::ReplicationSiteMetrics
     }
 }
 
-async fn build_metrics_summary(
-    local_peer: &PeerInfo,
-    peers: &BTreeMap<String, PeerInfo>,
-    reachable_peers: &HashSet<String>,
-) -> SRMetricsSummary {
-    let Some(stats) = current_replication_stats_handle() else {
-        return SRMetricsSummary::default();
-    };
+fn build_metrics_summary<'a>(
+    local_peer: &'a PeerInfo,
+    peers: &'a BTreeMap<String, PeerInfo>,
+    reachable_peers: &'a HashSet<String>,
+) -> BoxFuture<'a, SRMetricsSummary> {
+    Box::pin(async move {
+        let Some(stats) = current_replication_stats_handle() else {
+            return SRMetricsSummary::default();
+        };
 
-    let node = stats.site_metrics_snapshot().await;
-    let failures = site_failure_stats(&node);
-    let mut metrics = BTreeMap::new();
+        let node = stats.site_metrics_snapshot().await;
+        let failures = site_failure_stats(&node);
+        let mut metrics = BTreeMap::new();
 
-    // Emit an entry for every peer, not just the local one. An operator reading
-    // this page needs to know whether the *remote* site is reachable; reporting
-    // only "I am online" made a peer outage invisible here, so a site could be
-    // down for minutes while the status page stayed green.
-    for (deployment_id, peer) in peers {
-        let is_local = deployment_id == &local_peer.deployment_id;
-        let reachable = is_local || reachable_peers.contains(deployment_id);
-        let health = peer_health_metric(&peer.endpoint, reachable).await;
+        // Emit an entry for every peer, not just the local one. An operator reading
+        // this page needs to know whether the *remote* site is reachable; reporting
+        // only "I am online" made a peer outage invisible here, so a site could be
+        // down for minutes while the status page stayed green.
+        for (deployment_id, peer) in peers {
+            let is_local = deployment_id == &local_peer.deployment_id;
+            let reachable = is_local || reachable_peers.contains(deployment_id);
+            let health = peer_health_metric(&peer.endpoint, reachable).await;
 
-        metrics.insert(
-            deployment_id.clone(),
-            peer_metric_entry(
-                deployment_id,
-                &peer.endpoint,
-                is_local,
-                reachable,
-                health,
-                (node.replica_size, node.replica_count),
-                failures.clone(),
-            ),
-        );
-    }
+            metrics.insert(
+                deployment_id.clone(),
+                peer_metric_entry(
+                    deployment_id,
+                    &peer.endpoint,
+                    is_local,
+                    reachable,
+                    health,
+                    (node.replica_size, node.replica_count),
+                    failures.clone(),
+                ),
+            );
+        }
 
-    // A peer map that somehow omits the local deployment must still report the
-    // local counters rather than silently dropping them.
-    metrics.entry(local_peer.deployment_id.clone()).or_insert_with(|| SRMetric {
-        deployment_id: local_peer.deployment_id.clone(),
-        endpoint: local_peer.endpoint.clone(),
-        online: true,
-        last_online: Some(OffsetDateTime::now_utc()),
-        replicated_size: node.replica_size,
-        replicated_count: node.replica_count,
-        failed: failures,
-        ..Default::default()
-    });
+        // A peer map that somehow omits the local deployment must still report the
+        // local counters rather than silently dropping them.
+        metrics.entry(local_peer.deployment_id.clone()).or_insert_with(|| SRMetric {
+            deployment_id: local_peer.deployment_id.clone(),
+            endpoint: local_peer.endpoint.clone(),
+            online: true,
+            last_online: Some(OffsetDateTime::now_utc()),
+            replicated_size: node.replica_size,
+            replicated_count: node.replica_count,
+            failed: failures,
+            ..Default::default()
+        });
 
-    SRMetricsSummary {
-        active_workers: WorkerStat {
-            curr: node.active_workers_curr,
-            avg: node.active_workers_avg,
-            max: node.active_workers_max,
-        },
-        replica_size: node.replica_size,
-        replica_count: node.replica_count,
-        queued: InQueueMetric {
-            curr: qstat(node.queued_curr_count, node.queued_curr_bytes),
-            avg: qstat(node.queued_avg_count, node.queued_avg_bytes),
-            max: qstat(node.queued_max_count, node.queued_max_bytes),
-        },
-        in_progress: InProgressMetric::default(),
-        proxied: ReplProxyMetric {
-            get_total: non_negative_u64(node.proxy_get_total),
-            head_total: non_negative_u64(node.proxy_head_total),
-            get_failed_total: non_negative_u64(node.proxy_get_failed),
-            head_failed_total: non_negative_u64(node.proxy_head_failed),
-            put_tag_total: non_negative_u64(node.proxy_put_tag_total),
-            put_tag_failed_total: non_negative_u64(node.proxy_put_tag_failed),
-            get_tag_total: non_negative_u64(node.proxy_get_tag_total),
-            get_tag_failed_total: non_negative_u64(node.proxy_get_tag_failed),
-            remove_tag_total: non_negative_u64(node.proxy_delete_tag_total),
-            remove_tag_failed_total: non_negative_u64(node.proxy_delete_tag_failed),
-        },
-        metrics,
-        uptime: node.uptime,
-        ..Default::default()
-    }
+        SRMetricsSummary {
+            active_workers: WorkerStat {
+                curr: node.active_workers_curr,
+                avg: node.active_workers_avg,
+                max: node.active_workers_max,
+            },
+            replica_size: node.replica_size,
+            replica_count: node.replica_count,
+            queued: InQueueMetric {
+                curr: qstat(node.queued_curr_count, node.queued_curr_bytes),
+                avg: qstat(node.queued_avg_count, node.queued_avg_bytes),
+                max: qstat(node.queued_max_count, node.queued_max_bytes),
+            },
+            in_progress: InProgressMetric::default(),
+            proxied: ReplProxyMetric {
+                get_total: non_negative_u64(node.proxy_get_total),
+                head_total: non_negative_u64(node.proxy_head_total),
+                get_failed_total: non_negative_u64(node.proxy_get_failed),
+                head_failed_total: non_negative_u64(node.proxy_head_failed),
+                put_tag_total: non_negative_u64(node.proxy_put_tag_total),
+                put_tag_failed_total: non_negative_u64(node.proxy_put_tag_failed),
+                get_tag_total: non_negative_u64(node.proxy_get_tag_total),
+                get_tag_failed_total: non_negative_u64(node.proxy_get_tag_failed),
+                remove_tag_total: non_negative_u64(node.proxy_delete_tag_total),
+                remove_tag_failed_total: non_negative_u64(node.proxy_delete_tag_failed),
+            },
+            metrics,
+            uptime: node.uptime,
+            ..Default::default()
+        }
+    })
 }
 
 fn sr_metainfo_path(uri: &Uri) -> String {
@@ -2523,25 +2547,28 @@ fn sr_metainfo_path(uri: &Uri) -> String {
         .unwrap_or_else(|| "/rustfs/admin/v3/site-replication/metainfo".to_string())
 }
 
-async fn fetch_peer_sr_info(
-    peer: &PeerInfo,
-    state: &SiteReplicationState,
-    service_account_secret_key: &str,
-    uri: &Uri,
-) -> S3Result<SRInfo> {
-    if state.service_account_access_key.is_empty() || service_account_secret_key.is_empty() {
-        return Err(s3_error!(InvalidRequest, "site replication service account is not configured"));
-    }
+fn fetch_peer_sr_info<'a>(
+    peer: &'a PeerInfo,
+    state: &'a SiteReplicationState,
+    service_account_secret_key: &'a str,
+    uri: &'a Uri,
+) -> BoxFuture<'a, S3Result<SRInfo>> {
+    Box::pin(async move {
+        if state.service_account_access_key.is_empty() || service_account_secret_key.is_empty() {
+            return Err(s3_error!(InvalidRequest, "site replication service account is not configured"));
+        }
 
-    let body = PeerAdminRequest::get(&runtime_peer_connection(peer)?, &sr_metainfo_path(uri), &state.service_account_access_key)
-        .send_get(service_account_secret_key)
-        .await?;
+        let body =
+            PeerAdminRequest::get(&runtime_peer_connection(peer)?, &sr_metainfo_path(uri), &state.service_account_access_key)
+                .send_get(service_account_secret_key)
+                .await?;
 
-    serde_json::from_slice(&body).map_err(|e| {
-        S3Error::with_message(
-            S3ErrorCode::InternalError,
-            format!("parse site replication metainfo from {} failed: {e}", peer.endpoint),
-        )
+        serde_json::from_slice(&body).map_err(|e| {
+            S3Error::with_message(
+                S3ErrorCode::InternalError,
+                format!("parse site replication metainfo from {} failed: {e}", peer.endpoint),
+            )
+        })
     })
 }
 
@@ -3426,105 +3453,115 @@ fn endpoint_refresh_capability_supported(peer: &PeerInfo, status: StatusCode, bo
     peer_capability_response_supported(peer, status, body)
 }
 
-async fn require_add_peer_tls_capability(sites: &[PeerSite], local_peer: &PeerInfo) -> S3Result<()> {
-    if !add_peer_tls_capability_required(sites) {
-        return Ok(());
-    }
-
-    let remote_sites = peer_tls_capability_probe_sites(sites)
-        .into_iter()
-        .filter(|site| !same_identity_endpoint(&site.endpoint, &local_peer.endpoint))
-        .collect::<Vec<_>>();
-    let probes = futures::future::join_all(remote_sites.iter().map(|site| async move {
-        let connection = PeerConnection::try_from(*site)?;
-        let client = site_replication_client_for(&connection).await?;
-        PeerAdminRequest::put(&connection, SITE_REPLICATION_PEER_TLS_CAPABILITY_PATH, &site.access_key)
-            .with_client(&client)
-            .send_raw(&site.secret_key, Some(&()))
-            .await
-    }))
-    .await;
-    for (site, probe) in remote_sites.into_iter().zip(probes) {
-        let (status, body) = probe?;
-        let peer = normalize_peer_site(site.clone(), false);
-        if !peer_capability_response_supported(&peer, status, &body)? {
-            return Err(s3_error!(
-                InvalidRequest,
-                "site `{}` does not support site replication TLS settings",
-                site.endpoint
-            ));
+fn require_add_peer_tls_capability<'a>(sites: &'a [PeerSite], local_peer: &'a PeerInfo) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        if !add_peer_tls_capability_required(sites) {
+            return Ok(());
         }
-    }
-    Ok(())
-}
 
-async fn require_edit_peer_tls_capability(
-    state: &SiteReplicationState,
-    proposed: &PeerInfo,
-    local_peer: &PeerInfo,
-    access_key: &str,
-    secret_key: &str,
-) -> S3Result<()> {
-    let existing = existing_peer_for_edit(state, proposed);
-    if !edit_peer_tls_capability_required(existing, proposed) {
-        return Ok(());
-    }
-
-    let mut route_peer = proposed.clone();
-    if let Some(existing) = existing
-        && route_peer.deployment_id != existing.deployment_id
-    {
-        route_peer.deployment_id = existing.deployment_id.clone();
-    }
-    let routes = PendingEndpointRefresh {
-        peer: route_peer,
-        ..Default::default()
-    };
-    let targets = state
-        .peers
-        .values()
-        .filter(|target| target.deployment_id != local_peer.deployment_id)
-        .collect::<Vec<_>>();
-    let probes = futures::future::join_all(targets.iter().map(|target| {
-        send_endpoint_refresh_admin_request_raw(
-            target,
-            &routes,
-            SITE_REPLICATION_PEER_TLS_CAPABILITY_PATH,
-            access_key,
-            secret_key,
-            &(),
-        )
-    }))
-    .await;
-    for (target, probe) in targets.into_iter().zip(probes) {
-        let (status, body) = probe?;
-        if !peer_capability_response_supported(target, status, &body)? {
-            return Err(s3_error!(
-                InvalidRequest,
-                "site `{}` does not support site replication TLS settings",
-                target.endpoint
-            ));
+        let remote_sites = peer_tls_capability_probe_sites(sites)
+            .into_iter()
+            .filter(|site| !same_identity_endpoint(&site.endpoint, &local_peer.endpoint))
+            .collect::<Vec<_>>();
+        let probes = futures::future::join_all(remote_sites.iter().map(|site| async move {
+            let connection = PeerConnection::try_from(*site)?;
+            let client = site_replication_client_for(&connection).await?;
+            PeerAdminRequest::put(&connection, SITE_REPLICATION_PEER_TLS_CAPABILITY_PATH, &site.access_key)
+                .with_client(&client)
+                .send_raw(&site.secret_key, Some(&()))
+                .await
+        }))
+        .await;
+        for (site, probe) in remote_sites.into_iter().zip(probes) {
+            let (status, body) = probe?;
+            let peer = normalize_peer_site(site.clone(), false);
+            if !peer_capability_response_supported(&peer, status, &body)? {
+                return Err(s3_error!(
+                    InvalidRequest,
+                    "site `{}` does not support site replication TLS settings",
+                    site.endpoint
+                ));
+            }
         }
-    }
-    Ok(())
-}
-
-async fn probe_proposed_peer_tls_transport(peer: &PeerInfo, access_key: &str, secret_key: &str) -> S3Result<()> {
-    let connection = PeerConnection::try_from(peer)?;
-    let client = site_replication_client_for(&connection).await?;
-    let (status, body) = PeerAdminRequest::put(&connection, SITE_REPLICATION_PEER_TLS_CAPABILITY_PATH, access_key)
-        .with_client(&client)
-        .send_raw(secret_key, Some(&()))
-        .await?;
-    if peer_capability_response_supported(peer, status, &body)? {
         Ok(())
-    } else {
-        Err(s3_error!(
-            InvalidRequest,
-            "site `{}` does not support site replication TLS settings",
-            peer.endpoint
-        ))
-    }
+    })
+}
+
+fn require_edit_peer_tls_capability<'a>(
+    state: &'a SiteReplicationState,
+    proposed: &'a PeerInfo,
+    local_peer: &'a PeerInfo,
+    access_key: &'a str,
+    secret_key: &'a str,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let existing = existing_peer_for_edit(state, proposed);
+        if !edit_peer_tls_capability_required(existing, proposed) {
+            return Ok(());
+        }
+
+        let mut route_peer = proposed.clone();
+        if let Some(existing) = existing
+            && route_peer.deployment_id != existing.deployment_id
+        {
+            route_peer.deployment_id = existing.deployment_id.clone();
+        }
+        let routes = PendingEndpointRefresh {
+            peer: route_peer,
+            ..Default::default()
+        };
+        let targets = state
+            .peers
+            .values()
+            .filter(|target| target.deployment_id != local_peer.deployment_id)
+            .collect::<Vec<_>>();
+        let probes = futures::future::join_all(targets.iter().map(|target| {
+            send_endpoint_refresh_admin_request_raw(
+                target,
+                &routes,
+                SITE_REPLICATION_PEER_TLS_CAPABILITY_PATH,
+                access_key,
+                secret_key,
+                &(),
+            )
+        }))
+        .await;
+        for (target, probe) in targets.into_iter().zip(probes) {
+            let (status, body) = probe?;
+            if !peer_capability_response_supported(target, status, &body)? {
+                return Err(s3_error!(
+                    InvalidRequest,
+                    "site `{}` does not support site replication TLS settings",
+                    target.endpoint
+                ));
+            }
+        }
+        Ok(())
+    })
+}
+
+fn probe_proposed_peer_tls_transport<'a>(
+    peer: &'a PeerInfo,
+    access_key: &'a str,
+    secret_key: &'a str,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let connection = PeerConnection::try_from(peer)?;
+        let client = site_replication_client_for(&connection).await?;
+        let (status, body) = PeerAdminRequest::put(&connection, SITE_REPLICATION_PEER_TLS_CAPABILITY_PATH, access_key)
+            .with_client(&client)
+            .send_raw(secret_key, Some(&()))
+            .await?;
+        if peer_capability_response_supported(peer, status, &body)? {
+            Ok(())
+        } else {
+            Err(s3_error!(
+                InvalidRequest,
+                "site `{}` does not support site replication TLS settings",
+                peer.endpoint
+            ))
+        }
+    })
 }
 
 fn endpoint_refresh_route_endpoints(target: &PeerInfo, pending: &PendingEndpointRefresh) -> S3Result<Vec<PeerConnection>> {
@@ -3599,29 +3636,35 @@ fn endpoint_refresh_remote_targets<'a>(
         .collect()
 }
 
-async fn send_endpoint_refresh_admin_request<T: Serialize>(
-    target: &PeerInfo,
-    pending: &PendingEndpointRefresh,
-    path: &str,
-    access_key: &str,
-    secret_key: &str,
-    body: &T,
-) -> S3Result<Vec<u8>> {
-    let (status, response) = send_endpoint_refresh_admin_request_raw(target, pending, path, access_key, secret_key, body).await?;
-    endpoint_refresh_response(target, status, response)
+fn send_endpoint_refresh_admin_request<'a, T: Serialize + Sync>(
+    target: &'a PeerInfo,
+    pending: &'a PendingEndpointRefresh,
+    path: &'a str,
+    access_key: &'a str,
+    secret_key: &'a str,
+    body: &'a T,
+) -> BoxFuture<'a, S3Result<Vec<u8>>> {
+    Box::pin(async move {
+        let (status, response) =
+            send_endpoint_refresh_admin_request_raw(target, pending, path, access_key, secret_key, body).await?;
+        endpoint_refresh_response(target, status, response)
+    })
 }
 
-async fn send_endpoint_refresh_admin_request_with_transports<T: Serialize>(
-    target: &PeerInfo,
-    transports: &[PeerTransport],
-    path: &str,
-    access_key: &str,
-    secret_key: &str,
-    body: &T,
-) -> S3Result<Vec<u8>> {
-    let (status, response) =
-        send_endpoint_refresh_admin_request_raw_with_transports(target, transports, path, access_key, secret_key, body).await?;
-    endpoint_refresh_response(target, status, response)
+fn send_endpoint_refresh_admin_request_with_transports<'a, T: Serialize + Sync>(
+    target: &'a PeerInfo,
+    transports: &'a [PeerTransport],
+    path: &'a str,
+    access_key: &'a str,
+    secret_key: &'a str,
+    body: &'a T,
+) -> BoxFuture<'a, S3Result<Vec<u8>>> {
+    Box::pin(async move {
+        let (status, response) =
+            send_endpoint_refresh_admin_request_raw_with_transports(target, transports, path, access_key, secret_key, body)
+                .await?;
+        endpoint_refresh_response(target, status, response)
+    })
 }
 
 fn endpoint_refresh_response(target: &PeerInfo, status: StatusCode, response: Vec<u8>) -> S3Result<Vec<u8>> {
@@ -3639,84 +3682,90 @@ fn endpoint_refresh_response(target: &PeerInfo, status: StatusCode, response: Ve
     ))
 }
 
-async fn send_endpoint_refresh_admin_request_raw<T: Serialize>(
-    target: &PeerInfo,
-    pending: &PendingEndpointRefresh,
-    path: &str,
-    access_key: &str,
-    secret_key: &str,
-    body: &T,
-) -> S3Result<(StatusCode, Vec<u8>)> {
-    let transports = endpoint_refresh_route_transports(target, pending).await?;
-    send_endpoint_refresh_admin_request_raw_with_transports(target, &transports, path, access_key, secret_key, body).await
+fn send_endpoint_refresh_admin_request_raw<'a, T: Serialize + Sync>(
+    target: &'a PeerInfo,
+    pending: &'a PendingEndpointRefresh,
+    path: &'a str,
+    access_key: &'a str,
+    secret_key: &'a str,
+    body: &'a T,
+) -> BoxFuture<'a, S3Result<(StatusCode, Vec<u8>)>> {
+    Box::pin(async move {
+        let transports = endpoint_refresh_route_transports(target, pending).await?;
+        send_endpoint_refresh_admin_request_raw_with_transports(target, &transports, path, access_key, secret_key, body).await
+    })
 }
 
-async fn send_endpoint_refresh_admin_request_raw_with_transports<T: Serialize>(
-    target: &PeerInfo,
-    transports: &[PeerTransport],
-    path: &str,
-    access_key: &str,
-    secret_key: &str,
-    body: &T,
-) -> S3Result<(StatusCode, Vec<u8>)> {
-    let mut last_error = None;
-    let mut last_response = None;
-    for transport in transports {
-        match PeerAdminRequest::put(&transport.connection, path, access_key)
-            .with_client(&transport.client)
-            .send_raw(secret_key, Some(body))
-            .await
-        {
-            Ok((status, response))
-                if matches!(status, StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::GONE)
-                    || status.is_server_error() =>
+fn send_endpoint_refresh_admin_request_raw_with_transports<'a, T: Serialize + Sync>(
+    target: &'a PeerInfo,
+    transports: &'a [PeerTransport],
+    path: &'a str,
+    access_key: &'a str,
+    secret_key: &'a str,
+    body: &'a T,
+) -> BoxFuture<'a, S3Result<(StatusCode, Vec<u8>)>> {
+    Box::pin(async move {
+        let mut last_error = None;
+        let mut last_response = None;
+        for transport in transports {
+            match PeerAdminRequest::put(&transport.connection, path, access_key)
+                .with_client(&transport.client)
+                .send_raw(secret_key, Some(body))
+                .await
             {
-                last_response = Some((status, response));
+                Ok((status, response))
+                    if matches!(status, StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::GONE)
+                        || status.is_server_error() =>
+                {
+                    last_response = Some((status, response));
+                }
+                Ok(response) => return Ok(response),
+                Err(err) => last_error = Some(err),
             }
-            Ok(response) => return Ok(response),
-            Err(err) => last_error = Some(err),
         }
-    }
 
-    if let Some(response) = last_response {
-        return Ok(response);
-    }
-    Err(last_error.unwrap_or_else(|| {
-        S3Error::with_message(
-            S3ErrorCode::InternalError,
-            format!("peer {} endpoint target refresh failed", target.endpoint),
-        )
-    }))
+        if let Some(response) = last_response {
+            return Ok(response);
+        }
+        Err(last_error.unwrap_or_else(|| {
+            S3Error::with_message(
+                S3ErrorCode::InternalError,
+                format!("peer {} endpoint target refresh failed", target.endpoint),
+            )
+        }))
+    })
 }
 
-async fn legacy_peer_bucket_names_with_transports(
-    target: &PeerInfo,
-    transports: &[PeerTransport],
-    access_key: &str,
-    secret_key: &str,
-) -> S3Result<Vec<String>> {
-    let mut last_error = None;
-    for transport in transports {
-        match PeerAdminRequest::get(
-            &transport.connection,
-            "/rustfs/admin/v3/site-replication/metainfo?buckets=true",
-            access_key,
-        )
-        .with_client(&transport.client)
-        .send_get(secret_key)
-        .await
-        {
-            Ok(body) => return peer_bucket_names_from_metainfo(transport.connection.endpoint(), &body),
-            Err(err) => last_error = Some(err),
+fn legacy_peer_bucket_names_with_transports<'a>(
+    target: &'a PeerInfo,
+    transports: &'a [PeerTransport],
+    access_key: &'a str,
+    secret_key: &'a str,
+) -> BoxFuture<'a, S3Result<Vec<String>>> {
+    Box::pin(async move {
+        let mut last_error = None;
+        for transport in transports {
+            match PeerAdminRequest::get(
+                &transport.connection,
+                "/rustfs/admin/v3/site-replication/metainfo?buckets=true",
+                access_key,
+            )
+            .with_client(&transport.client)
+            .send_get(secret_key)
+            .await
+            {
+                Ok(body) => return peer_bucket_names_from_metainfo(transport.connection.endpoint(), &body),
+                Err(err) => last_error = Some(err),
+            }
         }
-    }
 
-    Err(last_error.unwrap_or_else(|| {
-        S3Error::with_message(
-            S3ErrorCode::InternalError,
-            format!("list site replication buckets on peer {} failed", target.endpoint),
-        )
-    }))
+        Err(last_error.unwrap_or_else(|| {
+            S3Error::with_message(
+                S3ErrorCode::InternalError,
+                format!("list site replication buckets on peer {} failed", target.endpoint),
+            )
+        }))
+    })
 }
 
 fn peer_bucket_names_from_metainfo(endpoint: &str, body: &[u8]) -> S3Result<Vec<String>> {
@@ -4263,82 +4312,92 @@ fn push_unique_secret_candidate(candidates: &mut Vec<String>, secret: String) {
     }
 }
 
-async fn record_pending_rotation_secret_candidate(rotation_id: &str, secret: String) -> S3Result<()> {
-    if secret.is_empty() {
-        return Ok(());
-    }
-
+fn record_pending_rotation_secret_candidate(rotation_id: &str, secret: String) -> BoxFuture<'static, S3Result<()>> {
     let rotation_id = rotation_id.to_string();
-    update_site_replication_state_when_changed(move |state| {
-        let Some(pending) = state.pending_rotation.as_mut().filter(|pending| pending.id == rotation_id) else {
-            return Ok(StateCommit::Unchanged(()));
-        };
-        push_unique_secret_candidate(&mut pending.secret_candidates, secret);
-        Ok(StateCommit::Changed(()))
+    Box::pin(async move {
+        if secret.is_empty() {
+            return Ok(());
+        }
+
+        update_site_replication_state_when_changed(move |state| {
+            let Some(pending) = state.pending_rotation.as_mut().filter(|pending| pending.id == rotation_id) else {
+                return Ok(StateCommit::Unchanged(()));
+            };
+            push_unique_secret_candidate(&mut pending.secret_candidates, secret);
+            Ok(StateCommit::Changed(()))
+        })
+        .await
     })
-    .await
 }
 
-async fn record_pending_remove_secret_candidate(remove_id: &str, secret: String) -> S3Result<()> {
-    if secret.is_empty() {
-        return Ok(());
-    }
-
+fn record_pending_remove_secret_candidate(remove_id: &str, secret: String) -> BoxFuture<'static, S3Result<()>> {
     let remove_id = remove_id.to_string();
-    update_site_replication_state_when_changed(move |state| {
-        let Some(pending) = state.pending_remove.as_mut().filter(|pending| pending.id == remove_id) else {
-            return Ok(StateCommit::Unchanged(()));
-        };
-        push_unique_secret_candidate(&mut pending.secret_candidates, secret);
-        Ok(StateCommit::Changed(()))
+    Box::pin(async move {
+        if secret.is_empty() {
+            return Ok(());
+        }
+
+        update_site_replication_state_when_changed(move |state| {
+            let Some(pending) = state.pending_remove.as_mut().filter(|pending| pending.id == remove_id) else {
+                return Ok(StateCommit::Unchanged(()));
+            };
+            push_unique_secret_candidate(&mut pending.secret_candidates, secret);
+            Ok(StateCommit::Changed(()))
+        })
+        .await
     })
-    .await
 }
 
-async fn mark_pending_rotation_peer_acked(rotation_id: &str, deployment_id: &str) -> S3Result<()> {
+fn mark_pending_rotation_peer_acked(rotation_id: &str, deployment_id: &str) -> BoxFuture<'static, S3Result<()>> {
     let rotation_id = rotation_id.to_string();
     let deployment_id = deployment_id.to_string();
-    update_site_replication_state_when_changed(move |state| {
-        let Some(pending) = state.pending_rotation.as_mut().filter(|pending| pending.id == rotation_id) else {
-            return Ok(StateCommit::Unchanged(()));
-        };
-        pending.acked_deployment_ids.insert(deployment_id);
-        Ok(StateCommit::Changed(()))
+    Box::pin(async move {
+        update_site_replication_state_when_changed(move |state| {
+            let Some(pending) = state.pending_rotation.as_mut().filter(|pending| pending.id == rotation_id) else {
+                return Ok(StateCommit::Unchanged(()));
+            };
+            pending.acked_deployment_ids.insert(deployment_id);
+            Ok(StateCommit::Changed(()))
+        })
+        .await
     })
-    .await
 }
 
-async fn mark_pending_remove_peer_acked(remove_id: &str, deployment_id: &str) -> S3Result<()> {
+fn mark_pending_remove_peer_acked(remove_id: &str, deployment_id: &str) -> BoxFuture<'static, S3Result<()>> {
     let remove_id = remove_id.to_string();
     let deployment_id = deployment_id.to_string();
-    update_site_replication_state_when_changed(move |state| {
-        let Some(pending) = state.pending_remove.as_mut().filter(|pending| pending.id == remove_id) else {
-            return Ok(StateCommit::Unchanged(()));
-        };
-        pending.acked_deployment_ids.insert(deployment_id);
-        Ok(StateCommit::Changed(()))
+    Box::pin(async move {
+        update_site_replication_state_when_changed(move |state| {
+            let Some(pending) = state.pending_remove.as_mut().filter(|pending| pending.id == remove_id) else {
+                return Ok(StateCommit::Unchanged(()));
+            };
+            pending.acked_deployment_ids.insert(deployment_id);
+            Ok(StateCommit::Changed(()))
+        })
+        .await
     })
-    .await
 }
 
-async fn finalize_pending_rotation_if_complete(rotation_id: &str, local_peer: &PeerInfo) -> S3Result<bool> {
+fn finalize_pending_rotation_if_complete(rotation_id: &str, local_peer: &PeerInfo) -> BoxFuture<'static, S3Result<bool>> {
     let rotation_id = rotation_id.to_string();
     let local_peer = local_peer.clone();
-    update_site_replication_state_when_changed(move |state| {
-        let Some(pending) = state.pending_rotation.as_ref() else {
-            return Ok(StateCommit::Unchanged(true));
-        };
-        if pending.id != rotation_id {
-            return Ok(StateCommit::Unchanged(false));
-        }
-        if !pending_all_remote_peers_acked(&pending.peers, &local_peer, &pending.acked_deployment_ids) {
-            return Ok(StateCommit::Unchanged(false));
-        }
+    Box::pin(async move {
+        update_site_replication_state_when_changed(move |state| {
+            let Some(pending) = state.pending_rotation.as_ref() else {
+                return Ok(StateCommit::Unchanged(true));
+            };
+            if pending.id != rotation_id {
+                return Ok(StateCommit::Unchanged(false));
+            }
+            if !pending_all_remote_peers_acked(&pending.peers, &local_peer, &pending.acked_deployment_ids) {
+                return Ok(StateCommit::Unchanged(false));
+            }
 
-        state.pending_rotation = None;
-        Ok(StateCommit::Changed(true))
+            state.pending_rotation = None;
+            Ok(StateCommit::Changed(true))
+        })
+        .await
     })
-    .await
 }
 
 /// The candidate secrets a rotation push may sign with, in trial order: the
@@ -4445,85 +4504,94 @@ fn drive_pending_rotation<'a>(
 /// this site could not finish, and report the outcome. Runs under the tick's
 /// lifecycle guard, which is what keeps it from racing an operator re-running
 /// the rotation (that handler takes the same guard).
-async fn resume_pending_rotation(state: &SiteReplicationState, pending: &PendingRotation) {
-    let local_peer = current_local_runtime_peer(state);
-    match drive_pending_rotation(pending, &local_peer).await {
-        Ok((peer_errors, complete)) => {
-            if complete && peer_errors.is_empty() {
-                info!(
-                    event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-                    component = LOG_COMPONENT_ADMIN,
-                    subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-                    result = "pending_rotation_resumed",
-                    "admin site replication state"
-                );
-            } else {
+fn resume_pending_rotation<'a>(state: &'a SiteReplicationState, pending: &'a PendingRotation) -> BoxFuture<'a, ()> {
+    Box::pin(async move {
+        let local_peer = current_local_runtime_peer(state);
+        match drive_pending_rotation(pending, &local_peer).await {
+            Ok((peer_errors, complete)) => {
+                if complete && peer_errors.is_empty() {
+                    info!(
+                        event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                        component = LOG_COMPONENT_ADMIN,
+                        subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                        result = "pending_rotation_resumed",
+                        "admin site replication state"
+                    );
+                } else {
+                    warn!(
+                        event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                        component = LOG_COMPONENT_ADMIN,
+                        subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                        result = "pending_rotation_still_pending",
+                        error_count = peer_errors.len(),
+                        "admin site replication state"
+                    );
+                }
+            }
+            Err(err) => {
                 warn!(
                     event = EVENT_ADMIN_SITE_REPLICATION_STATE,
                     component = LOG_COMPONENT_ADMIN,
                     subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-                    result = "pending_rotation_still_pending",
-                    error_count = peer_errors.len(),
+                    result = "pending_rotation_resume_failed",
+                    error = ?err,
                     "admin site replication state"
                 );
             }
         }
-        Err(err) => {
-            warn!(
-                event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-                component = LOG_COMPONENT_ADMIN,
-                subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-                result = "pending_rotation_resume_failed",
-                error = ?err,
-                "admin site replication state"
-            );
-        }
-    }
+    })
 }
 
-async fn mark_pending_endpoint_refresh_peer_acked(refresh_id: &str, deployment_id: &str) -> S3Result<()> {
+fn mark_pending_endpoint_refresh_peer_acked(refresh_id: &str, deployment_id: &str) -> BoxFuture<'static, S3Result<()>> {
     let refresh_id = refresh_id.to_string();
     let deployment_id = deployment_id.to_string();
-    update_site_replication_state_when_changed(move |state| {
-        let Some(pending) = state
-            .pending_endpoint_refresh
-            .as_mut()
-            .filter(|pending| pending.id == refresh_id)
-        else {
-            return Ok(StateCommit::Unchanged(()));
-        };
-        pending.acked_deployment_ids.insert(deployment_id);
-        Ok(StateCommit::Changed(()))
+    Box::pin(async move {
+        update_site_replication_state_when_changed(move |state| {
+            let Some(pending) = state
+                .pending_endpoint_refresh
+                .as_mut()
+                .filter(|pending| pending.id == refresh_id)
+            else {
+                return Ok(StateCommit::Unchanged(()));
+            };
+            pending.acked_deployment_ids.insert(deployment_id);
+            Ok(StateCommit::Changed(()))
+        })
+        .await
     })
-    .await
 }
 
-async fn finalize_pending_endpoint_refresh_if_complete(refresh_id: &str, service_account_secret_key: &str) -> S3Result<bool> {
-    let state = load_site_replication_state().await?;
-    let Some(pending) = pending_endpoint_refresh(&state).filter(|pending| pending.id == refresh_id) else {
-        return Ok(true);
-    };
-    let local_peer = current_local_runtime_peer(&state);
-    if !pending_endpoint_refresh_is_complete(&state, &pending, &local_peer) {
-        return Ok(false);
-    }
-
-    refresh_bucket_targets_after_endpoint_edit(refresh_id, service_account_secret_key).await?;
-
-    let refresh_id = refresh_id.to_string();
-    update_site_replication_state_when_changed(move |state| {
-        let Some(pending) = pending_endpoint_refresh(state).filter(|pending| pending.id == refresh_id) else {
-            return Ok(StateCommit::Unchanged(true));
+fn finalize_pending_endpoint_refresh_if_complete<'a>(
+    refresh_id: &'a str,
+    service_account_secret_key: &'a str,
+) -> BoxFuture<'a, S3Result<bool>> {
+    Box::pin(async move {
+        let state = load_site_replication_state().await?;
+        let Some(pending) = pending_endpoint_refresh(&state).filter(|pending| pending.id == refresh_id) else {
+            return Ok(true);
         };
-        let local_peer = current_local_runtime_peer(state);
-        if !pending_endpoint_refresh_is_complete(state, &pending, &local_peer) {
-            return Ok(StateCommit::Unchanged(false));
+        let local_peer = current_local_runtime_peer(&state);
+        if !pending_endpoint_refresh_is_complete(&state, &pending, &local_peer) {
+            return Ok(false);
         }
-        *state = edit_state(std::mem::take(state), pending.peer, pending.ilm_expiry_override);
-        clear_pending_endpoint_refresh(state);
-        Ok(StateCommit::Changed(true))
+
+        refresh_bucket_targets_after_endpoint_edit(refresh_id, service_account_secret_key).await?;
+
+        let refresh_id = refresh_id.to_string();
+        update_site_replication_state_when_changed(move |state| {
+            let Some(pending) = pending_endpoint_refresh(state).filter(|pending| pending.id == refresh_id) else {
+                return Ok(StateCommit::Unchanged(true));
+            };
+            let local_peer = current_local_runtime_peer(state);
+            if !pending_endpoint_refresh_is_complete(state, &pending, &local_peer) {
+                return Ok(StateCommit::Unchanged(false));
+            }
+            *state = edit_state(std::mem::take(state), pending.peer, pending.ilm_expiry_override);
+            clear_pending_endpoint_refresh(state);
+            Ok(StateCommit::Changed(true))
+        })
+        .await
     })
-    .await
 }
 
 fn drive_pending_endpoint_refresh<'a>(
@@ -4604,75 +4672,87 @@ fn pending_endpoint_refresh_is_locally_driven(pending: &PendingEndpointRefresh) 
     !pending.remote_peers.is_empty()
 }
 
-async fn resume_pending_endpoint_refresh(state: &SiteReplicationState, pending: &PendingEndpointRefresh) {
-    if !pending_endpoint_refresh_is_locally_driven(pending) {
-        debug!(
-            event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-            component = LOG_COMPONENT_ADMIN,
-            subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-            result = "pending_endpoint_refresh_owned_by_peer_request",
-            "admin site replication state"
-        );
-        return;
-    }
-    match drive_pending_endpoint_refresh(state, pending).await {
-        Ok((peer_errors, true)) if peer_errors.is_empty() => {
-            info!(
+fn resume_pending_endpoint_refresh<'a>(
+    state: &'a SiteReplicationState,
+    pending: &'a PendingEndpointRefresh,
+) -> BoxFuture<'a, ()> {
+    Box::pin(async move {
+        if !pending_endpoint_refresh_is_locally_driven(pending) {
+            debug!(
                 event = EVENT_ADMIN_SITE_REPLICATION_STATE,
                 component = LOG_COMPONENT_ADMIN,
                 subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-                result = "pending_endpoint_refresh_resumed",
+                result = "pending_endpoint_refresh_owned_by_peer_request",
                 "admin site replication state"
             );
+            return;
         }
-        Ok((peer_errors, _)) => {
-            warn!(
-                event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-                component = LOG_COMPONENT_ADMIN,
-                subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-                result = "pending_endpoint_refresh_still_pending",
-                error_count = peer_errors.len(),
-                "admin site replication state"
-            );
+        match drive_pending_endpoint_refresh(state, pending).await {
+            Ok((peer_errors, true)) if peer_errors.is_empty() => {
+                info!(
+                    event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                    component = LOG_COMPONENT_ADMIN,
+                    subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                    result = "pending_endpoint_refresh_resumed",
+                    "admin site replication state"
+                );
+            }
+            Ok((peer_errors, _)) => {
+                warn!(
+                    event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                    component = LOG_COMPONENT_ADMIN,
+                    subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                    result = "pending_endpoint_refresh_still_pending",
+                    error_count = peer_errors.len(),
+                    "admin site replication state"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                    component = LOG_COMPONENT_ADMIN,
+                    subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                    result = "pending_endpoint_refresh_resume_failed",
+                    error = ?err,
+                    "admin site replication state"
+                );
+            }
         }
-        Err(err) => {
-            warn!(
-                event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-                component = LOG_COMPONENT_ADMIN,
-                subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-                result = "pending_endpoint_refresh_resume_failed",
-                error = ?err,
-                "admin site replication state"
-            );
-        }
-    }
-}
-
-async fn pending_remove_ready_to_finalize(remove_id: &str, local_peer: &PeerInfo) -> S3Result<Option<PendingRemove>> {
-    let state = load_site_replication_state().await?;
-    let Some(pending) = state.pending_remove.as_ref() else {
-        return Ok(None);
-    };
-    if pending.id != remove_id {
-        return Ok(None);
-    }
-    if !pending_all_remote_peers_acked(&pending.original_peers, local_peer, &pending.acked_deployment_ids) {
-        return Ok(None);
-    }
-
-    Ok(Some(pending.clone()))
-}
-
-async fn clear_pending_remove(remove_id: &str) -> S3Result<()> {
-    let remove_id = remove_id.to_string();
-    update_site_replication_state_when_changed(move |state| {
-        if state.pending_remove.as_ref().is_none_or(|pending| pending.id != remove_id) {
-            return Ok(StateCommit::Unchanged(()));
-        }
-        state.pending_remove = None;
-        Ok(StateCommit::Changed(()))
     })
-    .await
+}
+
+fn pending_remove_ready_to_finalize<'a>(
+    remove_id: &'a str,
+    local_peer: &'a PeerInfo,
+) -> BoxFuture<'a, S3Result<Option<PendingRemove>>> {
+    Box::pin(async move {
+        let state = load_site_replication_state().await?;
+        let Some(pending) = state.pending_remove.as_ref() else {
+            return Ok(None);
+        };
+        if pending.id != remove_id {
+            return Ok(None);
+        }
+        if !pending_all_remote_peers_acked(&pending.original_peers, local_peer, &pending.acked_deployment_ids) {
+            return Ok(None);
+        }
+
+        Ok(Some(pending.clone()))
+    })
+}
+
+fn clear_pending_remove(remove_id: &str) -> BoxFuture<'static, S3Result<()>> {
+    let remove_id = remove_id.to_string();
+    Box::pin(async move {
+        update_site_replication_state_when_changed(move |state| {
+            if state.pending_remove.as_ref().is_none_or(|pending| pending.id != remove_id) {
+                return Ok(StateCommit::Unchanged(()));
+            }
+            state.pending_remove = None;
+            Ok(StateCommit::Changed(()))
+        })
+        .await
+    })
 }
 
 /// Push a half-finished removal one step forward: notify every peer that has
@@ -4781,40 +4861,42 @@ fn drive_pending_remove<'a>(
 /// this site could not finish, and report the outcome. Runs under the tick's
 /// lifecycle guard, which is what keeps it from racing an operator re-running
 /// `replicate remove` (that handler takes the same guard).
-async fn resume_pending_remove(state: &SiteReplicationState, pending_remove: &PendingRemove) {
-    let local_peer = current_local_runtime_peer(state);
-    match drive_pending_remove(pending_remove, &local_peer).await {
-        Ok((peer_errors, complete)) => {
-            if complete && peer_errors.is_empty() {
-                info!(
-                    event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-                    component = LOG_COMPONENT_ADMIN,
-                    subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-                    result = "pending_remove_resumed",
-                    "admin site replication state"
-                );
-            } else {
+fn resume_pending_remove<'a>(state: &'a SiteReplicationState, pending_remove: &'a PendingRemove) -> BoxFuture<'a, ()> {
+    Box::pin(async move {
+        let local_peer = current_local_runtime_peer(state);
+        match drive_pending_remove(pending_remove, &local_peer).await {
+            Ok((peer_errors, complete)) => {
+                if complete && peer_errors.is_empty() {
+                    info!(
+                        event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                        component = LOG_COMPONENT_ADMIN,
+                        subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                        result = "pending_remove_resumed",
+                        "admin site replication state"
+                    );
+                } else {
+                    warn!(
+                        event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                        component = LOG_COMPONENT_ADMIN,
+                        subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                        result = "pending_remove_still_pending",
+                        error_count = peer_errors.len(),
+                        "admin site replication state"
+                    );
+                }
+            }
+            Err(err) => {
                 warn!(
                     event = EVENT_ADMIN_SITE_REPLICATION_STATE,
                     component = LOG_COMPONENT_ADMIN,
                     subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-                    result = "pending_remove_still_pending",
-                    error_count = peer_errors.len(),
+                    result = "pending_remove_resume_failed",
+                    error = ?err,
                     "admin site replication state"
                 );
             }
         }
-        Err(err) => {
-            warn!(
-                event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-                component = LOG_COMPONENT_ADMIN,
-                subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-                result = "pending_remove_resume_failed",
-                error = ?err,
-                "admin site replication state"
-            );
-        }
-    }
+    })
 }
 
 fn removed_deployment_ids_for_pending_remove(pending: &PendingRemove, local_peer: &PeerInfo) -> HashSet<String> {
@@ -5504,9 +5586,11 @@ fn cleanup_removed_site_replication_buckets<'a>(removed_deployment_ids: &'a Hash
     })
 }
 
-pub async fn site_replication_peer_deployment_id_for_endpoint(endpoint: &str) -> Option<String> {
-    let state = load_site_replication_state().await.ok()?;
-    peer_deployment_id_for_endpoint(&state, endpoint)
+pub fn site_replication_peer_deployment_id_for_endpoint(endpoint: &str) -> BoxFuture<'_, Option<String>> {
+    Box::pin(async move {
+        let state = load_site_replication_state().await.ok()?;
+        peer_deployment_id_for_endpoint(&state, endpoint)
+    })
 }
 
 /// Fix 1: after persisting a new site-replication state (add or join), enumerate every bucket
@@ -5736,41 +5820,43 @@ fn backfill_existing_buckets_after_add<'a>(
     })
 }
 
-async fn refresh_bucket_targets_after_service_account_rotation() {
-    let Some(store) = current_object_store_handle() else {
-        return;
-    };
-    let buckets = match store.list_bucket(&BucketOptions::default()).await {
-        Ok(buckets) => buckets,
-        Err(err) => {
-            warn!(
-                event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-                component = LOG_COMPONENT_ADMIN,
-                subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-                result = "rotation_target_refresh_list_buckets_failed",
-                error = ?err,
-                "admin site replication state"
-            );
+fn refresh_bucket_targets_after_service_account_rotation() -> BoxFuture<'static, ()> {
+    Box::pin(async move {
+        let Some(store) = current_object_store_handle() else {
             return;
-        }
-    };
+        };
+        let buckets = match store.list_bucket(&BucketOptions::default()).await {
+            Ok(buckets) => buckets,
+            Err(err) => {
+                warn!(
+                    event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                    component = LOG_COMPONENT_ADMIN,
+                    subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                    result = "rotation_target_refresh_list_buckets_failed",
+                    error = ?err,
+                    "admin site replication state"
+                );
+                return;
+            }
+        };
 
-    for bucket in buckets {
-        if crate::admin::storage_api::bucket::metadata::BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket.name) {
-            continue;
+        for bucket in buckets {
+            if crate::admin::storage_api::bucket::metadata::BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket.name) {
+                continue;
+            }
+            if let Err(err) = ensure_site_replication_bucket_targets(&bucket.name).await {
+                warn!(
+                    event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                    component = LOG_COMPONENT_ADMIN,
+                    subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                    bucket = %bucket.name,
+                    result = "rotation_target_refresh_failed",
+                    error = ?err,
+                    "admin site replication state"
+                );
+            }
         }
-        if let Err(err) = ensure_site_replication_bucket_targets(&bucket.name).await {
-            warn!(
-                event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-                component = LOG_COMPONENT_ADMIN,
-                subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-                bucket = %bucket.name,
-                result = "rotation_target_refresh_failed",
-                error = ?err,
-                "admin site replication state"
-            );
-        }
-    }
+    })
 }
 
 fn refresh_bucket_targets_after_endpoint_edit<'a>(
@@ -5928,12 +6014,14 @@ fn site_bucket_resync_target_for_peer<'a>(
 /// The persisted replication configuration and bucket targets, bypassing the
 /// node-local metadata cache. `ConfigNotFound` surfaces for a bucket without
 /// a replication configuration, matching the cached read's error.
-async fn site_bucket_resync_persisted_wiring(
+fn site_bucket_resync_persisted_wiring(
     bucket: &str,
-) -> Result<(PersistedReplicationConfiguration, BucketTargets), StorageError> {
-    let metadata = metadata_sys::get_config_from_disk(bucket).await?;
-    let config = metadata.replication_config.ok_or(StorageError::ConfigNotFound)?;
-    Ok((config, metadata.bucket_target_config.unwrap_or_default()))
+) -> BoxFuture<'_, Result<(PersistedReplicationConfiguration, BucketTargets), StorageError>> {
+    Box::pin(async move {
+        let metadata = metadata_sys::get_config_from_disk(bucket).await?;
+        let config = metadata.replication_config.ok_or(StorageError::ConfigNotFound)?;
+        Ok((config, metadata.bucket_target_config.unwrap_or_default()))
+    })
 }
 
 fn start_site_bucket_resync<'a>(bucket: &'a str, target_arn: &'a str, resync_id: &'a str) -> BoxFuture<'a, ResyncBucketStatus> {
@@ -6302,67 +6390,67 @@ fn bucket_meta_local_updated_at(
     }
 }
 
-async fn apply_bucket_meta_item(item: SRBucketMeta) -> S3Result<()> {
-    let Some(store) = current_object_store_handle() else {
-        return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
-    };
-    let expected_incarnation_id = metadata_sys::capture_bucket_metadata_incarnation(&item.bucket)
-        .await
-        .map_err(ApiError::from)?;
+fn apply_bucket_meta_item(item: SRBucketMeta) -> BoxFuture<'static, S3Result<()>> {
+    Box::pin(async move {
+        let Some(store) = current_object_store_handle() else {
+            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
+        };
+        let expected_incarnation_id = metadata_sys::capture_bucket_metadata_incarnation(&item.bucket)
+            .await
+            .map_err(ApiError::from)?;
 
-    store
-        .get_bucket_info(&item.bucket, &BucketOptions::default())
-        .await
-        .map_err(ApiError::from)?;
+        store
+            .get_bucket_info(&item.bucket, &BucketOptions::default())
+            .await
+            .map_err(ApiError::from)?;
 
-    let config_file = match item.r#type.as_str() {
-        "policy" => BUCKET_POLICY_CONFIG,
-        "tags" => BUCKET_TAGGING_CONFIG,
-        "version-config" => BUCKET_VERSIONING_CONFIG,
-        "object-lock-config" => OBJECT_LOCK_CONFIG,
-        "sse-config" => BUCKET_SSECONFIG,
-        "replication-config" => BUCKET_REPLICATION_CONFIG,
-        "quota-config" => BUCKET_QUOTA_CONFIG_FILE,
-        "lc-config" => BUCKET_LIFECYCLE_CONFIG,
-        "cors-config" => BUCKET_CORS_CONFIG,
-        _ => {
-            return Err(s3_error!(
-                NotImplemented,
-                "site replication bucket metadata type `{}` is not supported",
-                item.r#type
-            ));
+        let config_file = match item.r#type.as_str() {
+            "policy" => BUCKET_POLICY_CONFIG,
+            "tags" => BUCKET_TAGGING_CONFIG,
+            "version-config" => BUCKET_VERSIONING_CONFIG,
+            "object-lock-config" => OBJECT_LOCK_CONFIG,
+            "sse-config" => BUCKET_SSECONFIG,
+            "replication-config" => BUCKET_REPLICATION_CONFIG,
+            "quota-config" => BUCKET_QUOTA_CONFIG_FILE,
+            "lc-config" => BUCKET_LIFECYCLE_CONFIG,
+            "cors-config" => BUCKET_CORS_CONFIG,
+            _ => {
+                return Err(s3_error!(
+                    NotImplemented,
+                    "site replication bucket metadata type `{}` is not supported",
+                    item.r#type
+                ));
+            }
+        };
+
+        let incoming_updated_at = if item.r#type == "lc-config" {
+            item.expiry_updated_at.or(item.updated_at)
+        } else {
+            item.updated_at
+        };
+        let targets_guard = if item.r#type == "replication-config" {
+            Some(lock_bucket_targets_metadata(&item.bucket).await)
+        } else {
+            None
+        };
+        // lc-config staleness is judged on the expiry axis inside its merge block
+        // below: `lifecycle_config_updated_at` moves on local transition-only
+        // edits too, which would shadow newer peer expiry updates.
+        if item.r#type != "lc-config"
+            && let Ok(bucket_meta) = metadata_sys::get(&item.bucket).await
+        {
+            let local_updated_at = bucket_meta_local_updated_at(&bucket_meta, config_file);
+            if is_stale_update(local_updated_at, incoming_updated_at) {
+                return Ok(());
+            }
         }
-    };
 
-    let incoming_updated_at = if item.r#type == "lc-config" {
-        item.expiry_updated_at.or(item.updated_at)
-    } else {
-        item.updated_at
-    };
-    let targets_guard = if item.r#type == "replication-config" {
-        Some(lock_bucket_targets_metadata(&item.bucket).await)
-    } else {
-        None
-    };
-    // lc-config staleness is judged on the expiry axis inside its merge block
-    // below: `lifecycle_config_updated_at` moves on local transition-only
-    // edits too, which would shadow newer peer expiry updates.
-    if item.r#type != "lc-config"
-        && let Ok(bucket_meta) = metadata_sys::get(&item.bucket).await
-    {
-        let local_updated_at = bucket_meta_local_updated_at(&bucket_meta, config_file);
-        if is_stale_update(local_updated_at, incoming_updated_at) {
-            return Ok(());
-        }
-    }
-
-    // Nothing to write and nothing on disk to clear: the common case for a site joining a
-    // replicated bucket, where every incoming rule is the sender's own. Skipping the write
-    // avoids stamping an empty config over a bucket that never had one;
-    // `ensure_site_replication_bucket_setup` below still installs this site's own rules.
-    let mut skip_config_write = false;
-    let merged_replication_config =
-        if item.r#type == "replication-config" {
+        // Nothing to write and nothing on disk to clear: the common case for a site joining a
+        // replicated bucket, where every incoming rule is the sender's own. Skipping the write
+        // avoids stamping an empty config over a bucket that never had one;
+        // `ensure_site_replication_bucket_setup` below still installs this site's own rules.
+        let mut skip_config_write = false;
+        let merged_replication_config = if item.r#type == "replication-config" {
             let incoming = item
                 .replication_config
                 .as_ref()
@@ -6397,229 +6485,247 @@ async fn apply_bucket_meta_item(item: SRBucketMeta) -> S3Result<()> {
             None
         };
 
-    let (merged_lifecycle_config, lifecycle_guard) = if item.r#type == "lc-config" {
-        // Receiver-side gate, symmetric with the sender hook: a peer must not
-        // install expiry rules here while `replicateILMExpiry` is off. When
-        // the state cannot be read, fall through and apply (pre-gate
-        // behavior) rather than silently dropping a legitimate update. Note
-        // the gate acks with 200 — the sender treats the item as delivered
-        // and will not retry; items skipped inside the enable-flag
-        // propagation window are healed by repair, not by retry.
-        if let Ok(state) = load_site_replication_state().await
-            && !site_replication_state_replicates_ilm_expiry(&state)
-        {
-            return Ok(());
-        }
-
-        let incoming = match item.expiry_lc_config.as_ref() {
-            Some(raw) => {
-                let data = decode_bucket_meta_wire_value(raw);
-                match deserialize::<rustfs_gateway_types::persistence::PersistedLifecycleConfiguration>(&data) {
-                    Ok(config) => Some(config),
-                    // MinIO's delete tombstone / transition-only state is a
-                    // zero-rule document the strict deserializer rejects; it
-                    // means "no expiry rules here" (delete semantics). Any
-                    // other malformed payload is rejected — treating it as a
-                    // delete would let a bad payload erase local expiry rules.
-                    Err(_) if is_zero_rule_lifecycle_tombstone(&data) => None,
-                    Err(e) => return Err(s3_error!(InvalidRequest, "invalid lifecycle config: {e}")),
-                }
+        let (merged_lifecycle_config, lifecycle_guard) = if item.r#type == "lc-config" {
+            // Receiver-side gate, symmetric with the sender hook: a peer must not
+            // install expiry rules here while `replicateILMExpiry` is off. When
+            // the state cannot be read, fall through and apply (pre-gate
+            // behavior) rather than silently dropping a legitimate update. Note
+            // the gate acks with 200 — the sender treats the item as delivered
+            // and will not retry; items skipped inside the enable-flag
+            // propagation window are healed by repair, not by retry.
+            if let Ok(state) = load_site_replication_state().await
+                && !site_replication_state_replicates_ilm_expiry(&state)
+            {
+                return Ok(());
             }
-            None => None,
-        };
-        let lifecycle_guard =
-            metadata_sys::acquire_bucket_metadata_transaction_lock_for_incarnation(&item.bucket, expected_incarnation_id)
+
+            let incoming = match item.expiry_lc_config.as_ref() {
+                Some(raw) => {
+                    let data = decode_bucket_meta_wire_value(raw);
+                    match deserialize::<rustfs_gateway_types::persistence::PersistedLifecycleConfiguration>(&data) {
+                        Ok(config) => Some(config),
+                        // MinIO's delete tombstone / transition-only state is a
+                        // zero-rule document the strict deserializer rejects; it
+                        // means "no expiry rules here" (delete semantics). Any
+                        // other malformed payload is rejected — treating it as a
+                        // delete would let a bad payload erase local expiry rules.
+                        Err(_) if is_zero_rule_lifecycle_tombstone(&data) => None,
+                        Err(e) => return Err(s3_error!(InvalidRequest, "invalid lifecycle config: {e}")),
+                    }
+                }
+                None => None,
+            };
+            let lifecycle_guard =
+                metadata_sys::acquire_bucket_metadata_transaction_lock_for_incarnation(&item.bucket, expected_incarnation_id)
+                    .await
+                    .map_err(ApiError::from)?;
+            let local_metadata = metadata_sys::get_config_from_disk(&item.bucket)
                 .await
                 .map_err(ApiError::from)?;
-        let local_metadata = metadata_sys::get_config_from_disk(&item.bucket)
-            .await
-            .map_err(ApiError::from)?;
-        let local = if local_metadata.lifecycle_config_xml.is_empty() {
-            None
-        } else {
-            Some(
-                deserialize::<rustfs_gateway_types::persistence::PersistedLifecycleConfiguration>(
-                    &local_metadata.lifecycle_config_xml,
-                )
-                .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("invalid local lifecycle config: {e}")))?,
-            )
-        };
-        let whole_config_axis = local_metadata.lifecycle_config_updated_at;
-        let local_axis = local_lifecycle_staleness_axis(local.as_ref(), whole_config_axis)
-            .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("invalid local lifecycle config: {e}")))?;
-        if is_stale_update(local_axis, incoming_updated_at) {
-            return Ok(());
-        }
-        let local_absent = local.is_none();
-        let merged = match merge_incoming_lifecycle_config(incoming, local, incoming_updated_at)
-            .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("serialize lifecycle failed: {e}")))?
-        {
-            Some(config) => Some(
-                serialize(&config)
-                    .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("serialize lifecycle failed: {e}")))?,
-            ),
-            None => {
-                skip_config_write = local_absent;
+            let local = if local_metadata.lifecycle_config_xml.is_empty() {
                 None
+            } else {
+                Some(
+                    deserialize::<rustfs_gateway_types::persistence::PersistedLifecycleConfiguration>(
+                        &local_metadata.lifecycle_config_xml,
+                    )
+                    .map_err(|e| {
+                        S3Error::with_message(S3ErrorCode::InternalError, format!("invalid local lifecycle config: {e}"))
+                    })?,
+                )
+            };
+            let whole_config_axis = local_metadata.lifecycle_config_updated_at;
+            let local_axis = local_lifecycle_staleness_axis(local.as_ref(), whole_config_axis)
+                .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("invalid local lifecycle config: {e}")))?;
+            if is_stale_update(local_axis, incoming_updated_at) {
+                return Ok(());
             }
-        };
-        (merged, Some(lifecycle_guard))
-    } else {
-        (None, None)
-    };
-
-    let data = match item.r#type.as_str() {
-        "policy" => item
-            .policy
-            .map(|policy| serde_json::to_vec(&policy))
-            .transpose()
-            .map_err(|e| s3_error!(InvalidRequest, "invalid bucket policy: {}", e))?,
-        "quota-config" => item
-            .quota
-            .map(|quota| serde_json::to_vec(&quota))
-            .transpose()
-            .map_err(|e| s3_error!(InvalidRequest, "invalid bucket quota: {}", e))?,
-        "tags" => decode_bucket_meta_wire_option(item.tags),
-        "version-config" => decode_bucket_meta_wire_option(item.versioning),
-        "object-lock-config" => decode_bucket_meta_wire_option(item.object_lock_config),
-        "sse-config" => decode_bucket_meta_wire_option(item.sse_config),
-        "replication-config" => merged_replication_config,
-        "lc-config" => merged_lifecycle_config,
-        "cors-config" => decode_bucket_meta_wire_option(item.cors),
-        _ => unreachable!(),
-    };
-
-    // Persist the SOURCE `updated_at` as the stored `*_config_updated_at`
-    // stamp, on writes and on deletes alike (backlog#2292). The staleness
-    // gate above compares the next item's source time against that stamp, so
-    // stamping the local apply time would reject a newer source edit that was
-    // merely delivered after this write or delete (two quick edits under
-    // delivery delay, or a peer clock ahead of ours).
-    // Items without a source time keep the local stamp; lc-config keeps it
-    // too: its staleness axis is the in-document `expiry_updated_at` the merge
-    // above records, and the whole-config time is only its deletion / legacy
-    // lower bound.
-    let source_updated_at = if item.r#type == "lc-config" { None } else { item.updated_at };
-
-    if !skip_config_write {
-        if let Some(data) = data {
-            if item.r#type == "quota-config" {
-                let quota: BucketQuota = serde_json::from_slice(&data)
-                    .map_err(|e| S3Error::with_message(S3ErrorCode::InvalidRequest, format!("invalid bucket quota: {e}")))?;
-                if quota.has_unsupported_reservation_protocol() {
-                    return Err(S3Error::with_message(
-                        S3ErrorCode::InvalidRequest,
-                        "unsupported bucket quota reservation protocol".to_string(),
-                    ));
+            let local_absent = local.is_none();
+            let merged = match merge_incoming_lifecycle_config(incoming, local, incoming_updated_at)
+                .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("serialize lifecycle failed: {e}")))?
+            {
+                Some(config) => Some(serialize(&config).map_err(|e| {
+                    S3Error::with_message(S3ErrorCode::InternalError, format!("serialize lifecycle failed: {e}"))
+                })?),
+                None => {
+                    skip_config_write = local_absent;
+                    None
                 }
-                if quota.uses_durable_reservations() {
-                    let proof = crate::admin::storage_api::acquire_or_probe_cross_pool_fence_fleet_proof()
+            };
+            (merged, Some(lifecycle_guard))
+        } else {
+            (None, None)
+        };
+
+        let data = match item.r#type.as_str() {
+            "policy" => item
+                .policy
+                .map(|policy| serde_json::to_vec(&policy))
+                .transpose()
+                .map_err(|e| s3_error!(InvalidRequest, "invalid bucket policy: {}", e))?,
+            "quota-config" => item
+                .quota
+                .map(|quota| serde_json::to_vec(&quota))
+                .transpose()
+                .map_err(|e| s3_error!(InvalidRequest, "invalid bucket quota: {}", e))?,
+            "tags" => decode_bucket_meta_wire_option(item.tags),
+            "version-config" => decode_bucket_meta_wire_option(item.versioning),
+            "object-lock-config" => decode_bucket_meta_wire_option(item.object_lock_config),
+            "sse-config" => decode_bucket_meta_wire_option(item.sse_config),
+            "replication-config" => merged_replication_config,
+            "lc-config" => merged_lifecycle_config,
+            "cors-config" => decode_bucket_meta_wire_option(item.cors),
+            _ => unreachable!(),
+        };
+
+        // Persist the SOURCE `updated_at` as the stored `*_config_updated_at`
+        // stamp, on writes and on deletes alike (backlog#2292). The staleness
+        // gate above compares the next item's source time against that stamp, so
+        // stamping the local apply time would reject a newer source edit that was
+        // merely delivered after this write or delete (two quick edits under
+        // delivery delay, or a peer clock ahead of ours).
+        // Items without a source time keep the local stamp; lc-config keeps it
+        // too: its staleness axis is the in-document `expiry_updated_at` the merge
+        // above records, and the whole-config time is only its deletion / legacy
+        // lower bound.
+        let source_updated_at = if item.r#type == "lc-config" { None } else { item.updated_at };
+
+        if !skip_config_write {
+            if let Some(data) = data {
+                if item.r#type == "quota-config" {
+                    let quota: BucketQuota = serde_json::from_slice(&data)
+                        .map_err(|e| S3Error::with_message(S3ErrorCode::InvalidRequest, format!("invalid bucket quota: {e}")))?;
+                    if quota.has_unsupported_reservation_protocol() {
+                        return Err(S3Error::with_message(
+                            S3ErrorCode::InvalidRequest,
+                            "unsupported bucket quota reservation protocol".to_string(),
+                        ));
+                    }
+                    if quota.uses_durable_reservations() {
+                        let proof = crate::admin::storage_api::acquire_or_probe_cross_pool_fence_fleet_proof()
+                            .await
+                            .ok_or_else(|| {
+                                S3Error::with_message(
+                                    S3ErrorCode::ServiceUnavailable,
+                                    "durable quota capability is not confirmed across the cluster".to_string(),
+                                )
+                            })?;
+                        match source_updated_at {
+                            Some(source_updated_at) => {
+                                metadata_sys::update_quota_if_incarnation_at(
+                                    &item.bucket,
+                                    data,
+                                    expected_incarnation_id,
+                                    &proof,
+                                    source_updated_at,
+                                )
+                                .await
+                            }
+                            None => {
+                                metadata_sys::update_quota_if_incarnation(&item.bucket, data, expected_incarnation_id, &proof)
+                                    .await
+                            }
+                        }
+                        .map_err(ApiError::from)?;
+                    } else {
+                        write_replicated_bucket_config(
+                            &item.bucket,
+                            config_file,
+                            data,
+                            expected_incarnation_id,
+                            source_updated_at,
+                        )
+                        .await?;
+                    }
+                } else {
+                    if let Some(guard) = lifecycle_guard.as_ref() {
+                        metadata_sys::update_under_transaction_lock(guard, &item.bucket, config_file, data)
+                            .await
+                            .map_err(ApiError::from)?;
+                    } else {
+                        write_replicated_bucket_config(
+                            &item.bucket,
+                            config_file,
+                            data,
+                            expected_incarnation_id,
+                            source_updated_at,
+                        )
+                        .await?;
+                    }
+                }
+            } else {
+                if let Some(guard) = lifecycle_guard.as_ref() {
+                    metadata_sys::delete_under_transaction_lock(guard, &item.bucket, config_file)
                         .await
-                        .ok_or_else(|| {
-                            S3Error::with_message(
-                                S3ErrorCode::ServiceUnavailable,
-                                "durable quota capability is not confirmed across the cluster".to_string(),
-                            )
-                        })?;
+                        .map_err(ApiError::from)?;
+                } else {
+                    // A delete is stamped like a write: the source time survives
+                    // as the config's `*_config_updated_at`, so a newer source
+                    // re-create delivered later is not judged stale against the
+                    // local time this delete landed (backlog#2292).
                     match source_updated_at {
                         Some(source_updated_at) => {
-                            metadata_sys::update_quota_if_incarnation_at(
+                            metadata_sys::delete_if_incarnation_at(
                                 &item.bucket,
-                                data,
+                                config_file,
                                 expected_incarnation_id,
-                                &proof,
                                 source_updated_at,
                             )
                             .await
                         }
-                        None => {
-                            metadata_sys::update_quota_if_incarnation(&item.bucket, data, expected_incarnation_id, &proof).await
-                        }
+                        None => metadata_sys::delete_if_incarnation(&item.bucket, config_file, expected_incarnation_id).await,
                     }
                     .map_err(ApiError::from)?;
-                } else {
-                    write_replicated_bucket_config(&item.bucket, config_file, data, expected_incarnation_id, source_updated_at)
-                        .await?;
                 }
-            } else {
-                if let Some(guard) = lifecycle_guard.as_ref() {
-                    metadata_sys::update_under_transaction_lock(guard, &item.bucket, config_file, data)
-                        .await
-                        .map_err(ApiError::from)?;
-                } else {
-                    write_replicated_bucket_config(&item.bucket, config_file, data, expected_incarnation_id, source_updated_at)
-                        .await?;
-                }
-            }
-        } else {
-            if let Some(guard) = lifecycle_guard.as_ref() {
-                metadata_sys::delete_under_transaction_lock(guard, &item.bucket, config_file)
-                    .await
-                    .map_err(ApiError::from)?;
-            } else {
-                // A delete is stamped like a write: the source time survives
-                // as the config's `*_config_updated_at`, so a newer source
-                // re-create delivered later is not judged stale against the
-                // local time this delete landed (backlog#2292).
-                match source_updated_at {
-                    Some(source_updated_at) => {
-                        metadata_sys::delete_if_incarnation_at(
-                            &item.bucket,
-                            config_file,
-                            expected_incarnation_id,
-                            source_updated_at,
-                        )
-                        .await
-                    }
-                    None => metadata_sys::delete_if_incarnation(&item.bucket, config_file, expected_incarnation_id).await,
-                }
-                .map_err(ApiError::from)?;
             }
         }
-    }
-    drop(lifecycle_guard);
-    drop(targets_guard);
+        drop(lifecycle_guard);
+        drop(targets_guard);
 
-    if !skip_config_write {
-        reload_bucket_metadata_on_peers(&item.bucket, "site_replication_bucket_meta", item.r#type == "lc-config").await;
-    }
+        if !skip_config_write {
+            reload_bucket_metadata_on_peers(&item.bucket, "site_replication_bucket_meta", item.r#type == "lc-config").await;
+        }
 
-    if item.r#type == "replication-config" {
-        // Rebuild the local outbound rules too: a site that joined an already-replicated
-        // bucket receives this item before it has any `site-repl-*` rule of its own.
-        ensure_site_replication_bucket_setup_for_incarnation(&item.bucket, expected_incarnation_id).await?;
-    }
+        if item.r#type == "replication-config" {
+            // Rebuild the local outbound rules too: a site that joined an already-replicated
+            // bucket receives this item before it has any `site-repl-*` rule of its own.
+            ensure_site_replication_bucket_setup_for_incarnation(&item.bucket, expected_incarnation_id).await?;
+        }
 
-    if item.r#type == "version-config"
-        && metadata_sys::get_versioning_config(&item.bucket)
-            .await
-            .ok()
-            .is_some_and(|(config, _)| config.enabled())
-    {
-        ensure_site_replication_bucket_setup_for_incarnation(&item.bucket, expected_incarnation_id).await?;
-    }
+        if item.r#type == "version-config"
+            && metadata_sys::get_versioning_config(&item.bucket)
+                .await
+                .ok()
+                .is_some_and(|(config, _)| config.enabled())
+        {
+            ensure_site_replication_bucket_setup_for_incarnation(&item.bucket, expected_incarnation_id).await?;
+        }
 
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Write one replicated bucket config, stamped with the item's source
 /// `updated_at` when it carries one and with the local clock otherwise
 /// (backlog#2292; see [`apply_bucket_meta_item`]).
-async fn write_replicated_bucket_config(
-    bucket: &str,
-    config_file: &str,
+fn write_replicated_bucket_config<'a>(
+    bucket: &'a str,
+    config_file: &'a str,
     data: Vec<u8>,
     expected_incarnation_id: Uuid,
     source_updated_at: Option<OffsetDateTime>,
-) -> S3Result<()> {
-    match source_updated_at {
-        Some(source_updated_at) => {
-            metadata_sys::update_if_incarnation_at(bucket, config_file, data, expected_incarnation_id, source_updated_at).await
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        match source_updated_at {
+            Some(source_updated_at) => {
+                metadata_sys::update_if_incarnation_at(bucket, config_file, data, expected_incarnation_id, source_updated_at)
+                    .await
+            }
+            None => metadata_sys::update_if_incarnation(bucket, config_file, data, expected_incarnation_id).await,
         }
-        None => metadata_sys::update_if_incarnation(bucket, config_file, data, expected_incarnation_id).await,
-    }
-    .map_err(ApiError::from)?;
-    Ok(())
+        .map_err(ApiError::from)?;
+        Ok(())
+    })
 }
 
 fn group_info_requires_upsert(update: &rustfs_madmin::GroupAddRemove) -> bool {
@@ -6688,63 +6794,67 @@ fn decode_service_account_replication_policy(
     }))
 }
 
-async fn apply_iam_item(item: SRIAMItem) -> S3Result<()> {
-    let Some(iam_sys) = current_iam_handle() else {
-        return Err(s3_error!(InvalidRequest, "iam not init"));
-    };
-    match item.r#type.as_str() {
-        // MinIO madmin-go sends `SRIAMItemSTSAcc = "sts-account"`. The legacy alias
-        // `sts-credential` (emitted by older RustFS releases) stays accepted permanently
-        // so mixed-version RustFS sites keep replicating STS credentials during rolling
-        // upgrades; it is a compatibility layer, not temporary code.
-        //
-        // STS credentials carry no source revision and leave no deletion mark,
-        // so they stay outside the ordered transaction below.
-        SR_IAM_ITEM_STS_ACC | SR_IAM_ITEM_STS_ACC_LEGACY => {
-            return apply_iam_sts_account_item(&iam_sys, item.sts_credential).await;
-        }
-        "policy" | "policy-mapping" | "group-info" | "iam-user" | "service-account" => {}
-        _ => {
-            return Err(s3_error!(
-                NotImplemented,
-                "site replication IAM item type `{}` is not supported",
-                item.r#type
-            ));
-        }
-    }
-
-    // One transaction per item (backlog#2291). The staleness verdict, the IAM
-    // write and the deletion-mark commit run under the distributed
-    // state-object lock, so an older grant and a newer revoke delivered
-    // concurrently — to this node or to a sibling node of this site — are
-    // applied one after the other, each judged against what the other left
-    // behind. The write stamps the record with the item's source
-    // `updated_at`, which is what the next item is judged against: stamping
-    // the local apply time would reject a newer source edit that was merely
-    // delivered later. A committed deletion leaves no record, so its source
-    // timestamp is kept as a mark in the same commit; failing to persist the
-    // mark fails the item, and the sender retries the (idempotent) deletion
-    // rather than leaving a revoke that a stale grant could still undo.
-    with_site_replication_state_transaction(move |mut state| async move {
-        let incoming_updated_at = item.updated_at;
-        let deletion_mark_entities = iam_item_deletion_mark_entities(&item);
-        let verdict = match item.r#type.as_str() {
-            "policy" => apply_iam_policy_item(&iam_sys, &state, &item.name, item.policy, incoming_updated_at).await?,
-            "policy-mapping" => apply_iam_policy_mapping_item(&iam_sys, &state, item.policy_mapping, incoming_updated_at).await?,
-            "group-info" => apply_iam_group_info_item(&iam_sys, &state, item.group_info, incoming_updated_at).await?,
-            "iam-user" => apply_iam_user_item(&iam_sys, &state, item.iam_user, incoming_updated_at).await?,
-            "service-account" => {
-                apply_iam_service_account_item(&iam_sys, &state, item.svc_acc_change, incoming_updated_at).await?
-            }
-            _ => unreachable!("unsupported IAM item types are rejected before the transaction"),
+fn apply_iam_item(item: SRIAMItem) -> BoxFuture<'static, S3Result<()>> {
+    Box::pin(async move {
+        let Some(iam_sys) = current_iam_handle() else {
+            return Err(s3_error!(InvalidRequest, "iam not init"));
         };
-        let changed = verdict == IamItemVerdict::Apply
-            && incoming_updated_at
-                .filter(|_| !deletion_mark_entities.is_empty())
-                .is_some_and(|deleted_at| record_iam_deletion_marks(&mut state, &deletion_mark_entities, deleted_at));
-        Ok(((), changed.then_some(state)))
+        match item.r#type.as_str() {
+            // MinIO madmin-go sends `SRIAMItemSTSAcc = "sts-account"`. The legacy alias
+            // `sts-credential` (emitted by older RustFS releases) stays accepted permanently
+            // so mixed-version RustFS sites keep replicating STS credentials during rolling
+            // upgrades; it is a compatibility layer, not temporary code.
+            //
+            // STS credentials carry no source revision and leave no deletion mark,
+            // so they stay outside the ordered transaction below.
+            SR_IAM_ITEM_STS_ACC | SR_IAM_ITEM_STS_ACC_LEGACY => {
+                return apply_iam_sts_account_item(&iam_sys, item.sts_credential).await;
+            }
+            "policy" | "policy-mapping" | "group-info" | "iam-user" | "service-account" => {}
+            _ => {
+                return Err(s3_error!(
+                    NotImplemented,
+                    "site replication IAM item type `{}` is not supported",
+                    item.r#type
+                ));
+            }
+        }
+
+        // One transaction per item (backlog#2291). The staleness verdict, the IAM
+        // write and the deletion-mark commit run under the distributed
+        // state-object lock, so an older grant and a newer revoke delivered
+        // concurrently — to this node or to a sibling node of this site — are
+        // applied one after the other, each judged against what the other left
+        // behind. The write stamps the record with the item's source
+        // `updated_at`, which is what the next item is judged against: stamping
+        // the local apply time would reject a newer source edit that was merely
+        // delivered later. A committed deletion leaves no record, so its source
+        // timestamp is kept as a mark in the same commit; failing to persist the
+        // mark fails the item, and the sender retries the (idempotent) deletion
+        // rather than leaving a revoke that a stale grant could still undo.
+        with_site_replication_state_transaction(move |mut state| async move {
+            let incoming_updated_at = item.updated_at;
+            let deletion_mark_entities = iam_item_deletion_mark_entities(&item);
+            let verdict = match item.r#type.as_str() {
+                "policy" => apply_iam_policy_item(&iam_sys, &state, &item.name, item.policy, incoming_updated_at).await?,
+                "policy-mapping" => {
+                    apply_iam_policy_mapping_item(&iam_sys, &state, item.policy_mapping, incoming_updated_at).await?
+                }
+                "group-info" => apply_iam_group_info_item(&iam_sys, &state, item.group_info, incoming_updated_at).await?,
+                "iam-user" => apply_iam_user_item(&iam_sys, &state, item.iam_user, incoming_updated_at).await?,
+                "service-account" => {
+                    apply_iam_service_account_item(&iam_sys, &state, item.svc_acc_change, incoming_updated_at).await?
+                }
+                _ => unreachable!("unsupported IAM item types are rejected before the transaction"),
+            };
+            let changed = verdict == IamItemVerdict::Apply
+                && incoming_updated_at
+                    .filter(|_| !deletion_mark_entities.is_empty())
+                    .is_some_and(|deleted_at| record_iam_deletion_marks(&mut state, &deletion_mark_entities, deleted_at));
+            Ok(((), changed.then_some(state)))
+        })
+        .await
     })
-    .await
 }
 
 /// The stamp a replicated write persists on the record: the item's source
@@ -6754,395 +6864,410 @@ fn replicated_write_stamp(incoming_updated_at: Option<OffsetDateTime>) -> Offset
     incoming_updated_at.unwrap_or_else(OffsetDateTime::now_utc)
 }
 
-async fn apply_iam_policy_item(
-    iam_sys: &IamSys<ObjectStore>,
-    marks: &SiteReplicationState,
-    name: &str,
+fn apply_iam_policy_item<'a>(
+    iam_sys: &'a IamSys<ObjectStore>,
+    marks: &'a SiteReplicationState,
+    name: &'a str,
     policy: Option<Value>,
     incoming_updated_at: Option<OffsetDateTime>,
-) -> S3Result<IamItemVerdict> {
-    // Judge the item against the local document's own timestamp — the source
-    // time of the edit that wrote it — so a delayed older body (or delete)
-    // cannot overwrite a newer edit; once the document is deleted, its
-    // deletion mark stands in for it (backlog#2291).
-    let local_updated_at = match iam_sys.get_policy_doc(name).await {
-        Ok(doc) => Some(doc.update_date.unwrap_or(OffsetDateTime::UNIX_EPOCH)),
-        Err(err) if rustfs_iam::error::is_err_no_such_policy(&err) => {
-            iam_deletion_mark(marks, &[iam_policy_deletion_mark_entity(name)])
-        }
-        Err(err) => return Err(ApiError::from(err).into()),
-    };
-    if judge_iam_item_staleness(local_updated_at, incoming_updated_at) == IamItemVerdict::SkipStale {
-        return Ok(IamItemVerdict::SkipStale);
-    }
-    if let Some(policy) = policy {
-        let policy: Policy =
-            serde_json::from_value(policy).map_err(|e| s3_error!(InvalidRequest, "invalid policy body: {}", e))?;
-        iam_sys
-            .set_policy_at(name, policy, replicated_write_stamp(incoming_updated_at))
-            .await
-            .map_err(ApiError::from)?;
-    } else {
-        // Idempotent delete: the retry drain replays recorded deletions, and
-        // an entity already absent here IS the converged outcome — erroring
-        // would wedge the replay forever (backlog#2071).
-        match iam_sys.delete_policy(name, true).await {
-            Ok(()) => {}
-            Err(err) if rustfs_iam::error::is_err_no_such_policy(&err) => {}
-            Err(err) => return Err(ApiError::from(err).into()),
-        }
-    }
-    Ok(IamItemVerdict::Apply)
-}
-
-async fn apply_iam_policy_mapping_item(
-    iam_sys: &IamSys<ObjectStore>,
-    marks: &SiteReplicationState,
-    policy_mapping: Option<SRPolicyMapping>,
-    incoming_updated_at: Option<OffsetDateTime>,
-) -> S3Result<IamItemVerdict> {
-    let Some(mapping) = policy_mapping else {
-        return Err(s3_error!(InvalidRequest, "policyMapping is required"));
-    };
-    let user_type = user_type_from_sr_wire(mapping.user_type).ok_or_else(|| s3_error!(InvalidRequest, "invalid userType"))?;
-    // Judge the item against the stored mapping's timestamp so a delayed older
-    // attach (or an older detach, `policy == ""`) cannot overwrite a newer one
-    // (backlog#2291). A detach removes the mapping outright, so once it is
-    // gone the detach's deletion mark stands in for the record.
-    let local_updated_at = match iam_sys
-        .get_mapped_policy_record(&mapping.user_or_group, user_type, mapping.is_group)
-        .await
-    {
-        Some(record) => Some(record.update_at),
-        None => iam_deletion_mark(
-            marks,
-            &[iam_policy_mapping_deletion_mark_entity(
-                &mapping.user_or_group,
-                mapping.user_type,
-                mapping.is_group,
-            )],
-        ),
-    };
-    if judge_iam_item_staleness(local_updated_at, incoming_updated_at) == IamItemVerdict::SkipStale {
-        return Ok(IamItemVerdict::SkipStale);
-    }
-    iam_sys
-        .policy_db_set_at(
-            &mapping.user_or_group,
-            user_type,
-            mapping.is_group,
-            &mapping.policy,
-            replicated_write_stamp(incoming_updated_at),
-        )
-        .await
-        .map_err(ApiError::from)?;
-    Ok(IamItemVerdict::Apply)
-}
-
-async fn apply_iam_group_info_item(
-    iam_sys: &IamSys<ObjectStore>,
-    marks: &SiteReplicationState,
-    group_info: Option<SRGroupInfo>,
-    incoming_updated_at: Option<OffsetDateTime>,
-) -> S3Result<IamItemVerdict> {
-    let Some(group_info) = group_info else {
-        return Err(s3_error!(InvalidRequest, "groupInfo is required"));
-    };
-    let update = group_info.update_req;
-    // The record is the group itself: its own timestamp moves on every
-    // membership or status change, so a delayed older add cannot re-add a
-    // member a newer removal took out, and a delayed older removal (or group
-    // delete) cannot undo a newer add (backlog#2291). Once the group is gone
-    // the marks of its deletion and of its members' removals stand in for it,
-    // so a stale add cannot re-create it or re-add a removed member.
-    let local_updated_at = match iam_sys.get_group_info(&update.group).await {
-        Some(group) => Some(group.update_at.unwrap_or(OffsetDateTime::UNIX_EPOCH)),
-        None => {
-            let entities: Vec<String> = std::iter::once(iam_group_deletion_mark_entity(&update.group))
-                .chain(
-                    update
-                        .members
-                        .iter()
-                        .map(|member| iam_group_member_deletion_mark_entity(&update.group, member)),
-                )
-                .collect();
-            iam_deletion_mark(marks, &entities)
-        }
-    };
-    if judge_iam_item_staleness(local_updated_at, incoming_updated_at) == IamItemVerdict::SkipStale {
-        return Ok(IamItemVerdict::SkipStale);
-    }
-    let stamp = replicated_write_stamp(incoming_updated_at);
-    if !group_info_requires_upsert(&update) {
-        // Idempotent removal: a replayed deletion may find the group or a
-        // member already gone (deleted here earlier, or the user tombstone
-        // was replayed first) — that IS the converged outcome, and erroring
-        // would wedge the retry drain forever (backlog#2071). Members absent
-        // here are dropped individually so one missing user cannot veto the
-        // removal of the members that do exist.
-        let mut members = Vec::with_capacity(update.members.len());
-        for member in update.members.iter() {
-            if iam_sys.get_user(member).await.is_some() {
-                members.push(member.clone());
-            }
-        }
-        if members.is_empty() && !update.members.is_empty() {
-            return Ok(IamItemVerdict::Apply);
-        }
-        match iam_sys.remove_users_from_group_at(&update.group, members, stamp).await {
-            Ok(_) => {}
-            Err(err) if rustfs_iam::error::is_err_no_such_group(&err) => {}
-            Err(err) => return Err(ApiError::from(err).into()),
-        }
-        return Ok(IamItemVerdict::Apply);
-    }
-
-    // A membership change carries the sender's client payload verbatim, and
-    // the madmin wire maps an unset `groupStatus` to Enabled
-    // (`crates/madmin/src/group.rs`), so writing the status alongside members
-    // would re-enable a group this site has disabled. Disabled can only come
-    // from an explicit "disabled", so it is never that default: honouring it
-    // keeps the full-IAM snapshot (`site_replication::hooks`), which always
-    // carries members and the real status, able to propagate a disabled group
-    // to a peer that does not have it yet — `GroupInfo::new` would otherwise
-    // create it enabled and hand its members live access.
-    let status_is_explicit = update.members.is_empty() || matches!(update.status, GroupStatus::Disabled);
-    iam_sys
-        .add_users_to_group_at(&update.group, update.members, stamp)
-        .await
-        .map_err(ApiError::from)?;
-    if status_is_explicit {
-        iam_sys
-            .set_group_status_at(&update.group, matches!(update.status, GroupStatus::Enabled), stamp)
-            .await
-            .map_err(ApiError::from)?;
-    }
-    Ok(IamItemVerdict::Apply)
-}
-
-async fn apply_iam_sts_account_item(iam_sys: &IamSys<ObjectStore>, sts_credential: Option<SRSTSCredential>) -> S3Result<()> {
-    let Some(sts_credential) = sts_credential else {
-        return Err(s3_error!(InvalidRequest, "stsCredential is required"));
-    };
-    let Some(secret) = current_token_signing_key() else {
-        return Err(s3_error!(InvalidRequest, "token signing key not initialized"));
-    };
-    let claims = get_claims_from_token_with_secret(&sts_credential.session_token, &secret)
-        .map_err(|e| s3_error!(InvalidRequest, "invalid STS session token: {e}"))?;
-    let expiration = claims
-        .get("exp")
-        .and_then(claims_unix_timestamp)
-        .map(OffsetDateTime::from_unix_timestamp)
-        .transpose()
-        .map_err(|e| s3_error!(InvalidRequest, "invalid STS expiry: {e}"))?;
-    let groups = string_list_claim(&claims, "groups");
-    let compatibility_policy = sts_replication_compatibility_policy(&claims, &sts_credential.parent_policy_mapping);
-    let cred = rustfs_credentials::Credentials {
-        access_key: sts_credential.access_key.clone(),
-        secret_key: sts_credential.secret_key.clone(),
-        session_token: sts_credential.session_token.clone(),
-        expiration,
-        status: "on".to_string(),
-        parent_user: sts_credential.parent_user.clone(),
-        groups,
-        claims: Some(claims),
-        ..Default::default()
-    };
-    iam_sys
-        .set_temp_user(&sts_credential.access_key, &cred, compatibility_policy)
-        .await
-        .map_err(ApiError::from)?;
-    Ok(())
-}
-
-async fn apply_iam_user_item(
-    iam_sys: &IamSys<ObjectStore>,
-    marks: &SiteReplicationState,
-    iam_user: Option<SRIAMUser>,
-    incoming_updated_at: Option<OffsetDateTime>,
-) -> S3Result<IamItemVerdict> {
-    let Some(user) = iam_user else {
-        return Err(s3_error!(InvalidRequest, "iamUser is required"));
-    };
-    // Once the identity is deleted, its deletion mark stands in for the
-    // record so a stale re-create cannot resurrect it (backlog#2291).
-    let local_updated_at = match iam_sys.get_user(&user.access_key).await {
-        Some(local) => Some(local.update_at.unwrap_or(OffsetDateTime::UNIX_EPOCH)),
-        None => iam_deletion_mark(marks, &[iam_user_deletion_mark_entity(&user.access_key)]),
-    };
-    if judge_iam_item_staleness(local_updated_at, incoming_updated_at) == IamItemVerdict::SkipStale {
-        return Ok(IamItemVerdict::SkipStale);
-    }
-    let stamp = replicated_write_stamp(incoming_updated_at);
-    if user.is_delete_req {
-        iam_sys.delete_user(&user.access_key, true).await.map_err(ApiError::from)?;
-    } else {
-        let Some(mut user_req) = user.user_req else {
-            return Err(s3_error!(InvalidRequest, "userReq is required"));
-        };
-        let is_status_only_update = user_req.secret_key.is_empty() && user_req.policy.is_none();
-        if is_status_only_update {
-            iam_sys
-                .set_user_status_at(&user.access_key, user_req.status, stamp)
-                .await
-                .map_err(ApiError::from)?;
-        } else {
-            // Older peers included the display policy on credential snapshots.
-            // Only a separate policy-mapping item can change the assignment.
-            if !user_req.secret_key.is_empty() {
-                user_req.policy = None;
-            }
-            iam_sys
-                .create_user_at(&user.access_key, &user_req, stamp)
-                .await
-                .map_err(ApiError::from)?;
-        }
-    }
-    Ok(IamItemVerdict::Apply)
-}
-
-async fn apply_iam_service_account_item(
-    iam_sys: &IamSys<ObjectStore>,
-    marks: &SiteReplicationState,
-    svc_acc_change: Option<SRSvcAccChange>,
-    incoming_updated_at: Option<OffsetDateTime>,
-) -> S3Result<IamItemVerdict> {
-    let Some(change) = svc_acc_change else {
-        return Err(s3_error!(InvalidRequest, "serviceAccountChange is required"));
-    };
-    let envelope = change.oidc_service_account_envelope;
-    let stamp = replicated_write_stamp(incoming_updated_at);
-    if let Some(create) = change.create {
-        // Like the user path: with the account already deleted here, the
-        // recorded deletion mark is the timestamp a stale create/update
-        // (a snapshot or a delayed delivery) has to beat (backlog#2291).
-        let local_updated_at = match iam_sys.get_user(&create.access_key).await {
-            Some(local) => Some(local.update_at.unwrap_or(OffsetDateTime::UNIX_EPOCH)),
-            None if create.access_key == SITE_REPLICATOR_SERVICE_ACCOUNT => None,
-            None => iam_deletion_mark(marks, &[format!("svc-acc:{}", create.access_key)]),
-        };
-        let replicated_policy = if create.access_key == SITE_REPLICATOR_SERVICE_ACCOUNT {
-            if local_updated_at.is_some_and(|local_updated_at| is_stale_update(local_updated_at, incoming_updated_at)) {
-                return Ok(IamItemVerdict::SkipStale);
-            }
-            ReplicatedServiceAccountPolicy {
-                policy: Some(site_replicator_service_account_policy()?),
-                is_envelope: false,
-            }
-        } else {
-            let Some(replicated_policy) =
-                decode_service_account_replication_policy(&create, envelope.as_ref(), incoming_updated_at, local_updated_at)?
-            else {
-                return Ok(IamItemVerdict::SkipStale);
-            };
-            replicated_policy
-        };
-        match iam_sys.get_service_account(&create.access_key).await {
-            Ok((existing, _)) => {
-                if existing.parent_user != create.parent {
-                    return Err(s3_error!(
-                        InvalidRequest,
-                        "service account {} already exists with a different parent user",
-                        create.access_key
-                    ));
-                }
-                iam_sys
-                    .update_service_account_at(
-                        &create.access_key,
-                        UpdateServiceAccountOpts {
-                            name: replicated_policy.metadata_for_existing_account(create.name),
-                            description: replicated_policy.metadata_for_existing_account(create.description),
-                            session_policy: replicated_policy.for_existing_account(),
-                            secret_key: Some(create.secret_key),
-                            expiration: create.expiration,
-                            status: (!create.status.is_empty()).then_some(create.status),
-                            parent_user: None,
-                            allow_site_replicator_account: create.access_key == SITE_REPLICATOR_SERVICE_ACCOUNT,
-                        },
-                        stamp,
-                    )
-                    .await
-                    .map_err(ApiError::from)?;
-            }
-            Err(err) if is_err_no_such_service_account(&err) => {
-                // A snapshot (bootstrap / repair / retry resend) carries the
-                // account's current status, and the account is created with
-                // it in the same write: a disabled account must never exist
-                // enabled here, not even between a create and a follow-up
-                // status write that might fail (backlog#2289).
-                iam_sys
-                    .new_service_account_at(
-                        &create.parent,
-                        Some(create.groups),
-                        NewServiceAccountOpts {
-                            session_policy: replicated_policy.policy,
-                            access_key: create.access_key,
-                            secret_key: create.secret_key,
-                            name: (!create.name.is_empty()).then_some(create.name),
-                            description: (!create.description.is_empty()).then_some(create.description),
-                            expiration: create.expiration,
-                            allow_site_replicator_account: true,
-                            claims: Some(create.claims),
-                            status: (!create.status.is_empty()).then_some(create.status),
-                        },
-                        stamp,
-                    )
-                    .await
-                    .map_err(ApiError::from)?;
+) -> BoxFuture<'a, S3Result<IamItemVerdict>> {
+    Box::pin(async move {
+        // Judge the item against the local document's own timestamp — the source
+        // time of the edit that wrote it — so a delayed older body (or delete)
+        // cannot overwrite a newer edit; once the document is deleted, its
+        // deletion mark stands in for it (backlog#2291).
+        let local_updated_at = match iam_sys.get_policy_doc(name).await {
+            Ok(doc) => Some(doc.update_date.unwrap_or(OffsetDateTime::UNIX_EPOCH)),
+            Err(err) if rustfs_iam::error::is_err_no_such_policy(&err) => {
+                iam_deletion_mark(marks, &[iam_policy_deletion_mark_entity(name)])
             }
             Err(err) => return Err(ApiError::from(err).into()),
-        }
-        return Ok(IamItemVerdict::Apply);
-    }
-
-    if let Some(update) = change.update {
-        if let Some(local) = iam_sys.get_user(&update.access_key).await
-            && is_stale_update(local.update_at.unwrap_or(OffsetDateTime::UNIX_EPOCH), incoming_updated_at)
-        {
+        };
+        if judge_iam_item_staleness(local_updated_at, incoming_updated_at) == IamItemVerdict::SkipStale {
             return Ok(IamItemVerdict::SkipStale);
         }
-        let allow_site_replicator_account = update.access_key == SITE_REPLICATOR_SERVICE_ACCOUNT;
-        let session_policy = if allow_site_replicator_account {
-            Some(site_replicator_service_account_policy()?)
+        if let Some(policy) = policy {
+            let policy: Policy =
+                serde_json::from_value(policy).map_err(|e| s3_error!(InvalidRequest, "invalid policy body: {}", e))?;
+            iam_sys
+                .set_policy_at(name, policy, replicated_write_stamp(incoming_updated_at))
+                .await
+                .map_err(ApiError::from)?;
         } else {
-            update.session_policy.as_str().and_then(|raw| serde_json::from_str(raw).ok())
+            // Idempotent delete: the retry drain replays recorded deletions, and
+            // an entity already absent here IS the converged outcome — erroring
+            // would wedge the replay forever (backlog#2071).
+            match iam_sys.delete_policy(name, true).await {
+                Ok(()) => {}
+                Err(err) if rustfs_iam::error::is_err_no_such_policy(&err) => {}
+                Err(err) => return Err(ApiError::from(err).into()),
+            }
+        }
+        Ok(IamItemVerdict::Apply)
+    })
+}
+
+fn apply_iam_policy_mapping_item<'a>(
+    iam_sys: &'a IamSys<ObjectStore>,
+    marks: &'a SiteReplicationState,
+    policy_mapping: Option<SRPolicyMapping>,
+    incoming_updated_at: Option<OffsetDateTime>,
+) -> BoxFuture<'a, S3Result<IamItemVerdict>> {
+    Box::pin(async move {
+        let Some(mapping) = policy_mapping else {
+            return Err(s3_error!(InvalidRequest, "policyMapping is required"));
         };
+        let user_type = user_type_from_sr_wire(mapping.user_type).ok_or_else(|| s3_error!(InvalidRequest, "invalid userType"))?;
+        // Judge the item against the stored mapping's timestamp so a delayed older
+        // attach (or an older detach, `policy == ""`) cannot overwrite a newer one
+        // (backlog#2291). A detach removes the mapping outright, so once it is
+        // gone the detach's deletion mark stands in for the record.
+        let local_updated_at = match iam_sys
+            .get_mapped_policy_record(&mapping.user_or_group, user_type, mapping.is_group)
+            .await
+        {
+            Some(record) => Some(record.update_at),
+            None => iam_deletion_mark(
+                marks,
+                &[iam_policy_mapping_deletion_mark_entity(
+                    &mapping.user_or_group,
+                    mapping.user_type,
+                    mapping.is_group,
+                )],
+            ),
+        };
+        if judge_iam_item_staleness(local_updated_at, incoming_updated_at) == IamItemVerdict::SkipStale {
+            return Ok(IamItemVerdict::SkipStale);
+        }
         iam_sys
-            .update_service_account_at(
-                &update.access_key,
-                UpdateServiceAccountOpts {
-                    session_policy,
-                    secret_key: (!update.secret_key.is_empty()).then_some(update.secret_key),
-                    name: (!update.name.is_empty()).then_some(update.name),
-                    description: (!update.description.is_empty()).then_some(update.description),
-                    expiration: update.expiration,
-                    status: (!update.status.is_empty()).then_some(update.status),
-                    // Peers replicate credentials, never the local parent binding:
-                    // each site resolves its own parent from its own IAM.
-                    parent_user: None,
-                    allow_site_replicator_account,
-                },
-                stamp,
+            .policy_db_set_at(
+                &mapping.user_or_group,
+                user_type,
+                mapping.is_group,
+                &mapping.policy,
+                replicated_write_stamp(incoming_updated_at),
             )
             .await
             .map_err(ApiError::from)?;
-        return Ok(IamItemVerdict::Apply);
-    }
+        Ok(IamItemVerdict::Apply)
+    })
+}
 
-    if let Some(delete) = change.delete {
-        if let Some(local) = iam_sys.get_user(&delete.access_key).await
-            && is_stale_update(local.update_at.unwrap_or(OffsetDateTime::UNIX_EPOCH), incoming_updated_at)
-        {
+fn apply_iam_group_info_item<'a>(
+    iam_sys: &'a IamSys<ObjectStore>,
+    marks: &'a SiteReplicationState,
+    group_info: Option<SRGroupInfo>,
+    incoming_updated_at: Option<OffsetDateTime>,
+) -> BoxFuture<'a, S3Result<IamItemVerdict>> {
+    Box::pin(async move {
+        let Some(group_info) = group_info else {
+            return Err(s3_error!(InvalidRequest, "groupInfo is required"));
+        };
+        let update = group_info.update_req;
+        // The record is the group itself: its own timestamp moves on every
+        // membership or status change, so a delayed older add cannot re-add a
+        // member a newer removal took out, and a delayed older removal (or group
+        // delete) cannot undo a newer add (backlog#2291). Once the group is gone
+        // the marks of its deletion and of its members' removals stand in for it,
+        // so a stale add cannot re-create it or re-add a removed member.
+        let local_updated_at = match iam_sys.get_group_info(&update.group).await {
+            Some(group) => Some(group.update_at.unwrap_or(OffsetDateTime::UNIX_EPOCH)),
+            None => {
+                let entities: Vec<String> = std::iter::once(iam_group_deletion_mark_entity(&update.group))
+                    .chain(
+                        update
+                            .members
+                            .iter()
+                            .map(|member| iam_group_member_deletion_mark_entity(&update.group, member)),
+                    )
+                    .collect();
+                iam_deletion_mark(marks, &entities)
+            }
+        };
+        if judge_iam_item_staleness(local_updated_at, incoming_updated_at) == IamItemVerdict::SkipStale {
             return Ok(IamItemVerdict::SkipStale);
         }
+        let stamp = replicated_write_stamp(incoming_updated_at);
+        if !group_info_requires_upsert(&update) {
+            // Idempotent removal: a replayed deletion may find the group or a
+            // member already gone (deleted here earlier, or the user tombstone
+            // was replayed first) — that IS the converged outcome, and erroring
+            // would wedge the retry drain forever (backlog#2071). Members absent
+            // here are dropped individually so one missing user cannot veto the
+            // removal of the members that do exist.
+            let mut members = Vec::with_capacity(update.members.len());
+            for member in update.members.iter() {
+                if iam_sys.get_user(member).await.is_some() {
+                    members.push(member.clone());
+                }
+            }
+            if members.is_empty() && !update.members.is_empty() {
+                return Ok(IamItemVerdict::Apply);
+            }
+            match iam_sys.remove_users_from_group_at(&update.group, members, stamp).await {
+                Ok(_) => {}
+                Err(err) if rustfs_iam::error::is_err_no_such_group(&err) => {}
+                Err(err) => return Err(ApiError::from(err).into()),
+            }
+            return Ok(IamItemVerdict::Apply);
+        }
+
+        // A membership change carries the sender's client payload verbatim, and
+        // the madmin wire maps an unset `groupStatus` to Enabled
+        // (`crates/madmin/src/group.rs`), so writing the status alongside members
+        // would re-enable a group this site has disabled. Disabled can only come
+        // from an explicit "disabled", so it is never that default: honouring it
+        // keeps the full-IAM snapshot (`site_replication::hooks`), which always
+        // carries members and the real status, able to propagate a disabled group
+        // to a peer that does not have it yet — `GroupInfo::new` would otherwise
+        // create it enabled and hand its members live access.
+        let status_is_explicit = update.members.is_empty() || matches!(update.status, GroupStatus::Disabled);
         iam_sys
-            .delete_service_account(&delete.access_key, true)
+            .add_users_to_group_at(&update.group, update.members, stamp)
             .await
             .map_err(ApiError::from)?;
-        return Ok(IamItemVerdict::Apply);
-    }
+        if status_is_explicit {
+            iam_sys
+                .set_group_status_at(&update.group, matches!(update.status, GroupStatus::Enabled), stamp)
+                .await
+                .map_err(ApiError::from)?;
+        }
+        Ok(IamItemVerdict::Apply)
+    })
+}
 
-    Err(s3_error!(InvalidRequest, "serviceAccountChange is empty"))
+fn apply_iam_sts_account_item<'a>(
+    iam_sys: &'a IamSys<ObjectStore>,
+    sts_credential: Option<SRSTSCredential>,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let Some(sts_credential) = sts_credential else {
+            return Err(s3_error!(InvalidRequest, "stsCredential is required"));
+        };
+        let Some(secret) = current_token_signing_key() else {
+            return Err(s3_error!(InvalidRequest, "token signing key not initialized"));
+        };
+        let claims = get_claims_from_token_with_secret(&sts_credential.session_token, &secret)
+            .map_err(|e| s3_error!(InvalidRequest, "invalid STS session token: {e}"))?;
+        let expiration = claims
+            .get("exp")
+            .and_then(claims_unix_timestamp)
+            .map(OffsetDateTime::from_unix_timestamp)
+            .transpose()
+            .map_err(|e| s3_error!(InvalidRequest, "invalid STS expiry: {e}"))?;
+        let groups = string_list_claim(&claims, "groups");
+        let compatibility_policy = sts_replication_compatibility_policy(&claims, &sts_credential.parent_policy_mapping);
+        let cred = rustfs_credentials::Credentials {
+            access_key: sts_credential.access_key.clone(),
+            secret_key: sts_credential.secret_key.clone(),
+            session_token: sts_credential.session_token.clone(),
+            expiration,
+            status: "on".to_string(),
+            parent_user: sts_credential.parent_user.clone(),
+            groups,
+            claims: Some(claims),
+            ..Default::default()
+        };
+        iam_sys
+            .set_temp_user(&sts_credential.access_key, &cred, compatibility_policy)
+            .await
+            .map_err(ApiError::from)?;
+        Ok(())
+    })
+}
+
+fn apply_iam_user_item<'a>(
+    iam_sys: &'a IamSys<ObjectStore>,
+    marks: &'a SiteReplicationState,
+    iam_user: Option<SRIAMUser>,
+    incoming_updated_at: Option<OffsetDateTime>,
+) -> BoxFuture<'a, S3Result<IamItemVerdict>> {
+    Box::pin(async move {
+        let Some(user) = iam_user else {
+            return Err(s3_error!(InvalidRequest, "iamUser is required"));
+        };
+        // Once the identity is deleted, its deletion mark stands in for the
+        // record so a stale re-create cannot resurrect it (backlog#2291).
+        let local_updated_at = match iam_sys.get_user(&user.access_key).await {
+            Some(local) => Some(local.update_at.unwrap_or(OffsetDateTime::UNIX_EPOCH)),
+            None => iam_deletion_mark(marks, &[iam_user_deletion_mark_entity(&user.access_key)]),
+        };
+        if judge_iam_item_staleness(local_updated_at, incoming_updated_at) == IamItemVerdict::SkipStale {
+            return Ok(IamItemVerdict::SkipStale);
+        }
+        let stamp = replicated_write_stamp(incoming_updated_at);
+        if user.is_delete_req {
+            iam_sys.delete_user(&user.access_key, true).await.map_err(ApiError::from)?;
+        } else {
+            let Some(mut user_req) = user.user_req else {
+                return Err(s3_error!(InvalidRequest, "userReq is required"));
+            };
+            let is_status_only_update = user_req.secret_key.is_empty() && user_req.policy.is_none();
+            if is_status_only_update {
+                iam_sys
+                    .set_user_status_at(&user.access_key, user_req.status, stamp)
+                    .await
+                    .map_err(ApiError::from)?;
+            } else {
+                // Older peers included the display policy on credential snapshots.
+                // Only a separate policy-mapping item can change the assignment.
+                if !user_req.secret_key.is_empty() {
+                    user_req.policy = None;
+                }
+                iam_sys
+                    .create_user_at(&user.access_key, &user_req, stamp)
+                    .await
+                    .map_err(ApiError::from)?;
+            }
+        }
+        Ok(IamItemVerdict::Apply)
+    })
+}
+
+fn apply_iam_service_account_item<'a>(
+    iam_sys: &'a IamSys<ObjectStore>,
+    marks: &'a SiteReplicationState,
+    svc_acc_change: Option<SRSvcAccChange>,
+    incoming_updated_at: Option<OffsetDateTime>,
+) -> BoxFuture<'a, S3Result<IamItemVerdict>> {
+    Box::pin(async move {
+        let Some(change) = svc_acc_change else {
+            return Err(s3_error!(InvalidRequest, "serviceAccountChange is required"));
+        };
+        let envelope = change.oidc_service_account_envelope;
+        let stamp = replicated_write_stamp(incoming_updated_at);
+        if let Some(create) = change.create {
+            // Like the user path: with the account already deleted here, the
+            // recorded deletion mark is the timestamp a stale create/update
+            // (a snapshot or a delayed delivery) has to beat (backlog#2291).
+            let local_updated_at = match iam_sys.get_user(&create.access_key).await {
+                Some(local) => Some(local.update_at.unwrap_or(OffsetDateTime::UNIX_EPOCH)),
+                None if create.access_key == SITE_REPLICATOR_SERVICE_ACCOUNT => None,
+                None => iam_deletion_mark(marks, &[format!("svc-acc:{}", create.access_key)]),
+            };
+            let replicated_policy = if create.access_key == SITE_REPLICATOR_SERVICE_ACCOUNT {
+                if local_updated_at.is_some_and(|local_updated_at| is_stale_update(local_updated_at, incoming_updated_at)) {
+                    return Ok(IamItemVerdict::SkipStale);
+                }
+                ReplicatedServiceAccountPolicy {
+                    policy: Some(site_replicator_service_account_policy()?),
+                    is_envelope: false,
+                }
+            } else {
+                let Some(replicated_policy) =
+                    decode_service_account_replication_policy(&create, envelope.as_ref(), incoming_updated_at, local_updated_at)?
+                else {
+                    return Ok(IamItemVerdict::SkipStale);
+                };
+                replicated_policy
+            };
+            match iam_sys.get_service_account(&create.access_key).await {
+                Ok((existing, _)) => {
+                    if existing.parent_user != create.parent {
+                        return Err(s3_error!(
+                            InvalidRequest,
+                            "service account {} already exists with a different parent user",
+                            create.access_key
+                        ));
+                    }
+                    iam_sys
+                        .update_service_account_at(
+                            &create.access_key,
+                            UpdateServiceAccountOpts {
+                                name: replicated_policy.metadata_for_existing_account(create.name),
+                                description: replicated_policy.metadata_for_existing_account(create.description),
+                                session_policy: replicated_policy.for_existing_account(),
+                                secret_key: Some(create.secret_key),
+                                expiration: create.expiration,
+                                status: (!create.status.is_empty()).then_some(create.status),
+                                parent_user: None,
+                                allow_site_replicator_account: create.access_key == SITE_REPLICATOR_SERVICE_ACCOUNT,
+                            },
+                            stamp,
+                        )
+                        .await
+                        .map_err(ApiError::from)?;
+                }
+                Err(err) if is_err_no_such_service_account(&err) => {
+                    // A snapshot (bootstrap / repair / retry resend) carries the
+                    // account's current status, and the account is created with
+                    // it in the same write: a disabled account must never exist
+                    // enabled here, not even between a create and a follow-up
+                    // status write that might fail (backlog#2289).
+                    iam_sys
+                        .new_service_account_at(
+                            &create.parent,
+                            Some(create.groups),
+                            NewServiceAccountOpts {
+                                session_policy: replicated_policy.policy,
+                                access_key: create.access_key,
+                                secret_key: create.secret_key,
+                                name: (!create.name.is_empty()).then_some(create.name),
+                                description: (!create.description.is_empty()).then_some(create.description),
+                                expiration: create.expiration,
+                                allow_site_replicator_account: true,
+                                claims: Some(create.claims),
+                                status: (!create.status.is_empty()).then_some(create.status),
+                            },
+                            stamp,
+                        )
+                        .await
+                        .map_err(ApiError::from)?;
+                }
+                Err(err) => return Err(ApiError::from(err).into()),
+            }
+            return Ok(IamItemVerdict::Apply);
+        }
+
+        if let Some(update) = change.update {
+            if let Some(local) = iam_sys.get_user(&update.access_key).await
+                && is_stale_update(local.update_at.unwrap_or(OffsetDateTime::UNIX_EPOCH), incoming_updated_at)
+            {
+                return Ok(IamItemVerdict::SkipStale);
+            }
+            let allow_site_replicator_account = update.access_key == SITE_REPLICATOR_SERVICE_ACCOUNT;
+            let session_policy = if allow_site_replicator_account {
+                Some(site_replicator_service_account_policy()?)
+            } else {
+                update.session_policy.as_str().and_then(|raw| serde_json::from_str(raw).ok())
+            };
+            iam_sys
+                .update_service_account_at(
+                    &update.access_key,
+                    UpdateServiceAccountOpts {
+                        session_policy,
+                        secret_key: (!update.secret_key.is_empty()).then_some(update.secret_key),
+                        name: (!update.name.is_empty()).then_some(update.name),
+                        description: (!update.description.is_empty()).then_some(update.description),
+                        expiration: update.expiration,
+                        status: (!update.status.is_empty()).then_some(update.status),
+                        // Peers replicate credentials, never the local parent binding:
+                        // each site resolves its own parent from its own IAM.
+                        parent_user: None,
+                        allow_site_replicator_account,
+                    },
+                    stamp,
+                )
+                .await
+                .map_err(ApiError::from)?;
+            return Ok(IamItemVerdict::Apply);
+        }
+
+        if let Some(delete) = change.delete {
+            if let Some(local) = iam_sys.get_user(&delete.access_key).await
+                && is_stale_update(local.update_at.unwrap_or(OffsetDateTime::UNIX_EPOCH), incoming_updated_at)
+            {
+                return Ok(IamItemVerdict::SkipStale);
+            }
+            iam_sys
+                .delete_service_account(&delete.access_key, true)
+                .await
+                .map_err(ApiError::from)?;
+            return Ok(IamItemVerdict::Apply);
+        }
+
+        Err(s3_error!(InvalidRequest, "serviceAccountChange is empty"))
+    })
 }
 
 fn claims_unix_timestamp(value: &Value) -> Option<i64> {
@@ -7666,11 +7791,14 @@ impl Operation for SiteReplicationStatusHandler {
 /// checks and expects an unbounded discard (its handler copies to io.Discard);
 /// buffering through the 1MB admin body cap turned any larger probe into a
 /// 400 and a false link failure. Stream and discard instead — no size cap.
-async fn drain_site_replication_devnull(mut input: Body) -> S3Result<()> {
-    while let Some(frame) = input.frame().await {
-        frame.map_err(|e| s3_error!(InvalidRequest, "failed to read devnull stream: {}", e))?;
-    }
-    Ok(())
+fn drain_site_replication_devnull(input: Body) -> BoxFuture<'static, S3Result<()>> {
+    Box::pin(async move {
+        let mut input = input;
+        while let Some(frame) = input.frame().await {
+            frame.map_err(|e| s3_error!(InvalidRequest, "failed to read devnull stream: {}", e))?;
+        }
+        Ok(())
+    })
 }
 
 pub struct SiteReplicationDevNullHandler {}
@@ -7761,18 +7889,20 @@ enum PeerJoinOutcome {
 ///
 /// `apply_iam` is injected so the interleaving regression tests can gate it
 /// mid-flight; production passes the real service-account upsert.
-async fn admit_peer_join<F, Fut>(
+fn admit_peer_join<F, Fut>(
     local_endpoint: String,
     join_req: SRPeerJoinReq,
     defer_sync_state_enable: bool,
     apply_iam: F,
-) -> S3Result<PeerJoinOutcome>
+) -> BoxFuture<'static, S3Result<PeerJoinOutcome>>
 where
     F: FnOnce(SRPeerJoinReq) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = S3Result<()>> + Send + 'static,
 {
-    let _lifecycle_guard = SiteReplicationLifecycleGuard::acquire().await?;
-    admit_peer_join_across_nodes(local_endpoint, join_req, defer_sync_state_enable, apply_iam).await
+    Box::pin(async move {
+        let _lifecycle_guard = SiteReplicationLifecycleGuard::acquire().await?;
+        admit_peer_join_across_nodes(local_endpoint, join_req, defer_sync_state_enable, apply_iam).await
+    })
 }
 
 /// [`admit_peer_join`] minus the process-local lifecycle guard: the
@@ -7780,120 +7910,126 @@ where
 /// exactly what a second node of this site runs concurrently — the lifecycle
 /// guard cannot reach it — so the separate-nodes regression test drives this
 /// function directly, and removing the admission lock breaks it.
-async fn admit_peer_join_across_nodes<F, Fut>(
+fn admit_peer_join_across_nodes<F, Fut>(
     local_endpoint: String,
     join_req: SRPeerJoinReq,
     defer_sync_state_enable: bool,
     apply_iam: F,
-) -> S3Result<PeerJoinOutcome>
+) -> BoxFuture<'static, S3Result<PeerJoinOutcome>>
 where
     F: FnOnce(SRPeerJoinReq) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = S3Result<()>> + Send + 'static,
 {
-    let store =
-        current_object_store_handle().ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()))?;
-    with_config_object_write_lock(
-        store,
-        SITE_REPLICATION_JOIN_ADMISSION_LOCK_PATH.to_string(),
-        move |_write_guard| async move {
-            let fresh = load_site_replication_state().await?;
-            let fresh_local_peer = local_peer_at_endpoint(local_endpoint.clone(), &fresh);
-            if fresh.pending_remove_v2.is_some() {
-                return Err(s3_error!(InvalidRequest, "durable decommission is pending"));
-            }
-            if !fresh.remove_v2_receipts.is_empty()
-                && !fresh.peers.contains_key(&fresh_local_peer.deployment_id)
-                && !join_req.peers.contains_key(&fresh_local_peer.deployment_id)
-            {
-                return Err(s3_error!(PreconditionFailed, "join does not include this deployment"));
-            }
-            if join_request_is_superseded(&fresh, join_req.updated_at) {
-                let peer = fresh
-                    .peers
-                    .get(&fresh_local_peer.deployment_id)
-                    .cloned()
-                    .unwrap_or(fresh_local_peer);
-                return Ok(PeerJoinOutcome::Superseded(peer));
-            }
-
-            apply_iam(join_req.clone()).await?;
-
-            let incoming_updated_at = join_req.updated_at;
-            update_site_replication_state_when_changed(move |state| {
-                if state.pending_remove_v2.is_some() {
+    Box::pin(async move {
+        let store = current_object_store_handle()
+            .ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()))?;
+        with_config_object_write_lock(
+            store,
+            SITE_REPLICATION_JOIN_ADMISSION_LOCK_PATH.to_string(),
+            move |_write_guard| async move {
+                let fresh = load_site_replication_state().await?;
+                let fresh_local_peer = local_peer_at_endpoint(local_endpoint.clone(), &fresh);
+                if fresh.pending_remove_v2.is_some() {
                     return Err(s3_error!(InvalidRequest, "durable decommission is pending"));
                 }
-                let local_peer = local_peer_at_endpoint(local_endpoint, state);
-                if join_request_is_superseded(state, incoming_updated_at) {
-                    let peer = state.peers.get(&local_peer.deployment_id).cloned().unwrap_or(local_peer);
-                    return Ok(StateCommit::Unchanged(PeerJoinOutcome::Superseded(peer)));
+                if !fresh.remove_v2_receipts.is_empty()
+                    && !fresh.peers.contains_key(&fresh_local_peer.deployment_id)
+                    && !join_req.peers.contains_key(&fresh_local_peer.deployment_id)
+                {
+                    return Err(s3_error!(PreconditionFailed, "join does not include this deployment"));
                 }
-                apply_peer_join(state, &local_peer, join_req, defer_sync_state_enable);
-                Ok(StateCommit::Changed(PeerJoinOutcome::Applied(Box::new(state.clone()), local_peer)))
-            })
-            .await
-        },
-    )
-    .await
-    .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("lock site replication join admission failed: {e}")))?
+                if join_request_is_superseded(&fresh, join_req.updated_at) {
+                    let peer = fresh
+                        .peers
+                        .get(&fresh_local_peer.deployment_id)
+                        .cloned()
+                        .unwrap_or(fresh_local_peer);
+                    return Ok(PeerJoinOutcome::Superseded(peer));
+                }
+
+                apply_iam(join_req.clone()).await?;
+
+                let incoming_updated_at = join_req.updated_at;
+                update_site_replication_state_when_changed(move |state| {
+                    if state.pending_remove_v2.is_some() {
+                        return Err(s3_error!(InvalidRequest, "durable decommission is pending"));
+                    }
+                    let local_peer = local_peer_at_endpoint(local_endpoint, state);
+                    if join_request_is_superseded(state, incoming_updated_at) {
+                        let peer = state.peers.get(&local_peer.deployment_id).cloned().unwrap_or(local_peer);
+                        return Ok(StateCommit::Unchanged(PeerJoinOutcome::Superseded(peer)));
+                    }
+                    apply_peer_join(state, &local_peer, join_req, defer_sync_state_enable);
+                    Ok(StateCommit::Changed(PeerJoinOutcome::Applied(Box::new(state.clone()), local_peer)))
+                })
+                .await
+            },
+        )
+        .await
+        .map_err(|e| {
+            S3Error::with_message(S3ErrorCode::InternalError, format!("lock site replication join admission failed: {e}"))
+        })?
+    })
 }
 
 /// Upsert the replication service account a peer join carries. No-op when the
 /// join brings no credentials.
-async fn apply_peer_join_service_account(join_req: SRPeerJoinReq) -> S3Result<()> {
-    if join_req.svc_acct_access_key.is_empty() || join_req.svc_acct_secret_key.is_empty() {
-        return Ok(());
-    }
-    let Some(iam_sys) = current_iam_handle() else {
-        return Err(s3_error!(InvalidRequest, "iam not init"));
-    };
+fn apply_peer_join_service_account(join_req: SRPeerJoinReq) -> BoxFuture<'static, S3Result<()>> {
+    Box::pin(async move {
+        if join_req.svc_acct_access_key.is_empty() || join_req.svc_acct_secret_key.is_empty() {
+            return Ok(());
+        }
+        let Some(iam_sys) = current_iam_handle() else {
+            return Err(s3_error!(InvalidRequest, "iam not init"));
+        };
 
-    if iam_sys.get_service_account(&join_req.svc_acct_access_key).await.is_ok() {
-        iam_sys
-            .update_service_account(
-                &join_req.svc_acct_access_key,
-                UpdateServiceAccountOpts {
-                    session_policy: if join_req.svc_acct_access_key == SITE_REPLICATOR_SERVICE_ACCOUNT {
-                        Some(site_replicator_service_account_policy()?)
-                    } else {
-                        None
+        if iam_sys.get_service_account(&join_req.svc_acct_access_key).await.is_ok() {
+            iam_sys
+                .update_service_account(
+                    &join_req.svc_acct_access_key,
+                    UpdateServiceAccountOpts {
+                        session_policy: if join_req.svc_acct_access_key == SITE_REPLICATOR_SERVICE_ACCOUNT {
+                            Some(site_replicator_service_account_policy()?)
+                        } else {
+                            None
+                        },
+                        secret_key: Some(join_req.svc_acct_secret_key.clone()),
+                        name: None,
+                        description: None,
+                        expiration: None,
+                        status: None,
+                        parent_user: None,
+                        allow_site_replicator_account: join_req.svc_acct_access_key == SITE_REPLICATOR_SERVICE_ACCOUNT,
                     },
-                    secret_key: Some(join_req.svc_acct_secret_key.clone()),
-                    name: None,
-                    description: None,
-                    expiration: None,
-                    status: None,
-                    parent_user: None,
-                    allow_site_replicator_account: join_req.svc_acct_access_key == SITE_REPLICATOR_SERVICE_ACCOUNT,
-                },
-            )
-            .await
-            .map_err(ApiError::from)?;
-    } else {
-        iam_sys
-            .new_service_account(
-                &join_req.svc_acct_parent,
-                None,
-                NewServiceAccountOpts {
-                    session_policy: if join_req.svc_acct_access_key == SITE_REPLICATOR_SERVICE_ACCOUNT {
-                        Some(site_replicator_service_account_policy()?)
-                    } else {
-                        None
+                )
+                .await
+                .map_err(ApiError::from)?;
+        } else {
+            iam_sys
+                .new_service_account(
+                    &join_req.svc_acct_parent,
+                    None,
+                    NewServiceAccountOpts {
+                        session_policy: if join_req.svc_acct_access_key == SITE_REPLICATOR_SERVICE_ACCOUNT {
+                            Some(site_replicator_service_account_policy()?)
+                        } else {
+                            None
+                        },
+                        access_key: join_req.svc_acct_access_key.clone(),
+                        secret_key: join_req.svc_acct_secret_key.clone(),
+                        name: None,
+                        description: None,
+                        expiration: None,
+                        allow_site_replicator_account: join_req.svc_acct_access_key == SITE_REPLICATOR_SERVICE_ACCOUNT,
+                        claims: None,
+                        status: None,
                     },
-                    access_key: join_req.svc_acct_access_key.clone(),
-                    secret_key: join_req.svc_acct_secret_key.clone(),
-                    name: None,
-                    description: None,
-                    expiration: None,
-                    allow_site_replicator_account: join_req.svc_acct_access_key == SITE_REPLICATOR_SERVICE_ACCOUNT,
-                    claims: None,
-                    status: None,
-                },
-            )
-            .await
-            .map_err(ApiError::from)?;
-    }
-    Ok(())
+                )
+                .await
+                .map_err(ApiError::from)?;
+        }
+        Ok(())
+    })
 }
 
 /// The answer to a join this site refused to apply because it had already

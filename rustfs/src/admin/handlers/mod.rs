@@ -113,14 +113,16 @@ pub(crate) fn owned_admin_json_response<T: serde::Serialize>(
     ))
 }
 
-async fn supervise_admin_mutation_erased(
+fn supervise_admin_mutation_erased(
     operation: &'static str,
     mutation: futures::future::BoxFuture<'static, rustfs_s3_types::S3Result<Box<dyn std::any::Any + Send>>>,
-) -> rustfs_s3_types::S3Result<Box<dyn std::any::Any + Send>> {
-    tokio::spawn(mutation).await.map_err(|err| {
-        let outcome = if err.is_cancelled() { "cancelled" } else { "panicked" };
-        rustfs_s3_types::s3_error!(InternalError, "{} task {}", operation, outcome)
-    })?
+) -> futures::future::BoxFuture<'static, rustfs_s3_types::S3Result<Box<dyn std::any::Any + Send>>> {
+    Box::pin(async move {
+        tokio::spawn(mutation).await.map_err(|err| {
+            let outcome = if err.is_cancelled() { "cancelled" } else { "panicked" };
+            rustfs_s3_types::s3_error!(InternalError, "{} task {}", operation, outcome)
+        })?
+    })
 }
 
 pub(crate) fn supervise_admin_mutation<T>(

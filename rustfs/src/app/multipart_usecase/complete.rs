@@ -288,7 +288,6 @@ impl DefaultMultipartUsecase {
                 );
                 match owner
                     .execute_complete_multipart_upload_owned(envelope, input, multipart_upload, origin)
-                    .boxed()
                     .await
                 {
                     Ok((output, obj_info)) => {
@@ -311,13 +310,14 @@ impl DefaultMultipartUsecase {
         .boxed()
     }
 
-    async fn execute_complete_multipart_upload_owned(
+    fn execute_complete_multipart_upload_owned(
         &self,
         envelope: RequestEnvelope,
         input: CompleteMultipartUploadInput,
         multipart_upload: Option<rustfs_gateway_types::dto::CompletedMultipartUpload>,
         mut origin: MultipartOrigin,
-    ) -> S3Result<(CompleteMultipartUploadOutput, StorageObjectInfo)> {
+    ) -> futures::future::BoxFuture<'_, S3Result<(CompleteMultipartUploadOutput, StorageObjectInfo)>> {
+        async move {
         static MANAGED_COMPLETE_HEADERS: std::sync::LazyLock<HeaderMap> = std::sync::LazyLock::new(|| {
             let mut h = HeaderMap::with_capacity(1);
             h.insert(http::header::IF_NONE_MATCH, HeaderValue::from_static("*"));
@@ -840,6 +840,8 @@ impl DefaultMultipartUsecase {
         let result = Ok(output);
         let _ = helper.complete_owned(&result, StatusCode::OK, &answer_headers);
         result.map(|output| (output, obj_info))
+        }
+        .boxed()
     }
 }
 

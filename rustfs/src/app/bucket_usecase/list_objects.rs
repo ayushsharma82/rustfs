@@ -25,7 +25,6 @@
 
 use super::*;
 use crate::app::storage_api::bucket_usecase::contract::list::ListOperations as _;
-use futures::FutureExt as _;
 use rustfs_gateway_types::OpaqueString;
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result};
 

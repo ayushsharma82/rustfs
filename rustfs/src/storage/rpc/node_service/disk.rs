@@ -33,6 +33,7 @@ use crate::storage::storage_api::{
     verify_tonic_mutation_body_digest,
 };
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use futures_util::{FutureExt as _, StreamExt as _, stream::FuturesUnordered};
 use rustfs_filemeta::FileInfo;
 use rustfs_io_metrics::internode_metrics::InternodeRpcDurationGuard;
@@ -86,81 +87,96 @@ impl LocalMutationTarget {
         }
     }
 
-    async fn write_local_format_control(&self, disk_ref: &str, path: &str, data: Bytes) -> Result<(), DiskError> {
-        match self {
-            Self::Ready(store) => store.write_local_format_control(disk_ref, path, data).await,
-            Self::Bootstrap(target) => target.write_local_format_control(disk_ref, path, data).await,
-            Self::Unbound => Err(DiskError::DiskNotFound),
-        }
+    fn write_local_format_control<'a>(
+        &'a self,
+        disk_ref: &'a str,
+        path: &'a str,
+        data: Bytes,
+    ) -> BoxFuture<'a, Result<(), DiskError>> {
+        Box::pin(async move {
+            match self {
+                Self::Ready(store) => store.write_local_format_control(disk_ref, path, data).await,
+                Self::Bootstrap(target) => target.write_local_format_control(disk_ref, path, data).await,
+                Self::Unbound => Err(DiskError::DiskNotFound),
+            }
+        })
     }
 
-    async fn recover_local_multipart_source(
-        &self,
-        disk_ref: &str,
+    fn recover_local_multipart_source<'a>(
+        &'a self,
+        disk_ref: &'a str,
         source: MultipartSourceRequest,
-    ) -> Result<crate::storage::storage_api::ecstore_disk::MultipartSourceResponse, DiskError> {
-        match self {
-            Self::Ready(store) => store.recover_local_multipart_source(disk_ref, source).await,
-            Self::Bootstrap(_) | Self::Unbound => Err(DiskError::DiskNotFound),
-        }
+    ) -> BoxFuture<'a, Result<crate::storage::storage_api::ecstore_disk::MultipartSourceResponse, DiskError>> {
+        Box::pin(async move {
+            match self {
+                Self::Ready(store) => store.recover_local_multipart_source(disk_ref, source).await,
+                Self::Bootstrap(_) | Self::Unbound => Err(DiskError::DiskNotFound),
+            }
+        })
     }
 
-    async fn recover_local_multipart_source_v2(
-        &self,
-        disk_ref: &str,
+    fn recover_local_multipart_source_v2<'a>(
+        &'a self,
+        disk_ref: &'a str,
         source: MultipartSourceV2Request,
-    ) -> Result<MultipartSourceV2Response, DiskError> {
-        match self {
-            Self::Ready(store) => store.recover_local_multipart_source_v2(disk_ref, source).await,
-            Self::Bootstrap(_) | Self::Unbound => Err(DiskError::DiskNotFound),
-        }
+    ) -> BoxFuture<'a, Result<MultipartSourceV2Response, DiskError>> {
+        Box::pin(async move {
+            match self {
+                Self::Ready(store) => store.recover_local_multipart_source_v2(disk_ref, source).await,
+                Self::Bootstrap(_) | Self::Unbound => Err(DiskError::DiskNotFound),
+            }
+        })
     }
 
-    async fn rename_local_data(
-        &self,
-        disk_ref: &str,
-        source: (&str, &str),
-        fi: &FileInfo,
-        destination: (&str, &str),
+    fn rename_local_data<'a>(
+        &'a self,
+        disk_ref: &'a str,
+        source: (&'a str, &'a str),
+        fi: &'a FileInfo,
+        destination: (&'a str, &'a str),
         scanner_token: Option<Uuid>,
         bucket_incarnation: Option<Uuid>,
-    ) -> Result<RenameDataResp, DiskError> {
-        match self {
-            Self::Ready(store) => {
-                if let Some(expected) = bucket_incarnation {
-                    return store
-                        .rename_local_data_at_incarnation(disk_ref, source, fi, destination, expected)
-                        .await;
+    ) -> BoxFuture<'a, Result<RenameDataResp, DiskError>> {
+        Box::pin(async move {
+            match self {
+                Self::Ready(store) => {
+                    if let Some(expected) = bucket_incarnation {
+                        return store
+                            .rename_local_data_at_incarnation(disk_ref, source, fi, destination, expected)
+                            .await;
+                    }
+                    store
+                        .rename_local_data(disk_ref, source, fi, destination, scanner_token)
+                        .await
                 }
-                store
-                    .rename_local_data(disk_ref, source, fi, destination, scanner_token)
-                    .await
-            }
-            Self::Bootstrap(target) => {
-                if bucket_incarnation.is_some() {
-                    return Err(DiskError::other("incarnation-bound rename requires a ready storage instance"));
+                Self::Bootstrap(target) => {
+                    if bucket_incarnation.is_some() {
+                        return Err(DiskError::other("incarnation-bound rename requires a ready storage instance"));
+                    }
+                    target
+                        .rename_local_data(disk_ref, source, fi, destination, scanner_token)
+                        .await
                 }
-                target
-                    .rename_local_data(disk_ref, source, fi, destination, scanner_token)
-                    .await
+                Self::Unbound => Err(DiskError::other("target disk instance is unavailable")),
             }
-            Self::Unbound => Err(DiskError::other("target disk instance is unavailable")),
-        }
+        })
     }
 
-    async fn undo_local_write(
-        &self,
-        disk_ref: &str,
-        volume: &str,
-        path: &str,
+    fn undo_local_write<'a>(
+        &'a self,
+        disk_ref: &'a str,
+        volume: &'a str,
+        path: &'a str,
         fi: FileInfo,
         opts: DeleteOptions,
-    ) -> Result<(), DiskError> {
-        match self {
-            Self::Ready(store) => store.undo_local_write(disk_ref, volume, path, fi, opts).await,
-            Self::Bootstrap(target) => target.undo_local_write(disk_ref, volume, path, fi, opts).await,
-            Self::Unbound => Err(DiskError::other("target disk instance is unavailable")),
-        }
+    ) -> BoxFuture<'a, Result<(), DiskError>> {
+        Box::pin(async move {
+            match self {
+                Self::Ready(store) => store.undo_local_write(disk_ref, volume, path, fi, opts).await,
+                Self::Bootstrap(target) => target.undo_local_write(disk_ref, volume, path, fi, opts).await,
+                Self::Unbound => Err(DiskError::other("target disk instance is unavailable")),
+            }
+        })
     }
 }
 
@@ -587,1008 +603,1105 @@ impl NodeService {
         Ok(store)
     }
 
-    pub(super) async fn handle_acquire_snapshot_lease(
-        &self,
+    pub(super) fn handle_acquire_snapshot_lease<'a>(
+        &'a self,
         request: Request<SnapshotLeaseRequest>,
         quota_fence: bool,
-    ) -> Result<Response<SnapshotLeaseResponse>, Status> {
-        let body = rustfs_protos::canonical_snapshot_lease_request_body(request.get_ref());
-        let quota_store = if quota_fence {
-            let topology = verify_quota_mutation_digest(&request, body)?;
-            if request.get_ref().volume != RUSTFS_META_BUCKET || !is_quota_mutation_fence_path(&request.get_ref().path) {
-                return Err(Status::invalid_argument("quota fence requires its internal mutation fence path"));
-            }
-            Some(Arc::clone(self.quota_store_for_topology(&self.local_mutation_target(), &topology)?))
-        } else {
-            verify_disk_mutation_digest(&request, body, "acquire_snapshot_lease")?;
-            None
-        };
-        let request = request.into_inner();
-        let disk = match quota_store {
-            Some(store) => store.quota_mutation_fence_disk(&request.disk).await,
-            None => self
-                .find_disk(&request.disk)
-                .await?
-                .ok_or_else(|| DiskError::other("cannot find disk")),
-        };
-        let result = match disk {
-            Ok(disk) => disk.acquire_snapshot_lease(&request.volume, &request.path).await,
-            Err(err) => Err(err),
-        };
-        Ok(snapshot_lease_response(result))
+    ) -> BoxFuture<'a, Result<Response<SnapshotLeaseResponse>, Status>> {
+        Box::pin(async move {
+            let body = rustfs_protos::canonical_snapshot_lease_request_body(request.get_ref());
+            let quota_store = if quota_fence {
+                let topology = verify_quota_mutation_digest(&request, body)?;
+                if request.get_ref().volume != RUSTFS_META_BUCKET || !is_quota_mutation_fence_path(&request.get_ref().path) {
+                    return Err(Status::invalid_argument("quota fence requires its internal mutation fence path"));
+                }
+                Some(Arc::clone(self.quota_store_for_topology(&self.local_mutation_target(), &topology)?))
+            } else {
+                verify_disk_mutation_digest(&request, body, "acquire_snapshot_lease")?;
+                None
+            };
+            let request = request.into_inner();
+            let disk = match quota_store {
+                Some(store) => store.quota_mutation_fence_disk(&request.disk).await,
+                None => self
+                    .find_disk(&request.disk)
+                    .await?
+                    .ok_or_else(|| DiskError::other("cannot find disk")),
+            };
+            let result = match disk {
+                Ok(disk) => disk.acquire_snapshot_lease(&request.volume, &request.path).await,
+                Err(err) => Err(err),
+            };
+            Ok(snapshot_lease_response(result))
+        })
     }
 
-    pub(super) async fn handle_renew_snapshot_lease(
-        &self,
+    pub(super) fn handle_renew_snapshot_lease<'a>(
+        &'a self,
         request: Request<SnapshotLeaseRenewRequest>,
-    ) -> Result<Response<SnapshotLeaseResponse>, Status> {
-        verify_disk_mutation_digest(
-            &request,
-            rustfs_protos::canonical_snapshot_lease_renew_request_body(request.get_ref()),
-            "renew_snapshot_lease",
-        )?;
-        let request = request.into_inner();
-        let token =
-            SnapshotLeaseToken::from_slice(&request.token).map_err(|_| Status::invalid_argument("invalid lease token"))?;
-        let result = match self.find_disk(&request.disk).await? {
-            Some(disk) => disk.renew_snapshot_lease(&request.volume, &request.path, token).await,
-            None => Err(DiskError::other("cannot find disk")),
-        };
-        Ok(snapshot_lease_response(result))
+    ) -> BoxFuture<'a, Result<Response<SnapshotLeaseResponse>, Status>> {
+        Box::pin(async move {
+            verify_disk_mutation_digest(
+                &request,
+                rustfs_protos::canonical_snapshot_lease_renew_request_body(request.get_ref()),
+                "renew_snapshot_lease",
+            )?;
+            let request = request.into_inner();
+            let token =
+                SnapshotLeaseToken::from_slice(&request.token).map_err(|_| Status::invalid_argument("invalid lease token"))?;
+            let result = match self.find_disk(&request.disk).await? {
+                Some(disk) => disk.renew_snapshot_lease(&request.volume, &request.path, token).await,
+                None => Err(DiskError::other("cannot find disk")),
+            };
+            Ok(snapshot_lease_response(result))
+        })
     }
 
-    pub(super) async fn handle_release_snapshot_lease(
-        &self,
+    pub(super) fn handle_release_snapshot_lease<'a>(
+        &'a self,
         request: Request<SnapshotLeaseReleaseRequest>,
         quota_fence: bool,
-    ) -> Result<Response<SnapshotLeaseMutationResponse>, Status> {
-        let body = rustfs_protos::canonical_snapshot_lease_release_request_body(request.get_ref());
-        let quota_store = if quota_fence {
-            let topology = verify_quota_mutation_digest(&request, body)?;
-            if request.get_ref().volume != RUSTFS_META_BUCKET || !is_quota_mutation_fence_path(&request.get_ref().path) {
-                return Err(Status::invalid_argument("quota fence requires its internal mutation fence path"));
-            }
-            Some(Arc::clone(self.quota_store_for_topology(&self.local_mutation_target(), &topology)?))
-        } else {
-            verify_disk_mutation_digest(&request, body, "release_snapshot_lease")?;
-            None
-        };
-        let request = request.into_inner();
-        let token = if request.token.as_ref() == SnapshotLeaseToken::revoke_all().as_bytes() {
-            SnapshotLeaseToken::revoke_all()
-        } else {
-            SnapshotLeaseToken::from_slice(&request.token).map_err(|_| Status::invalid_argument("invalid lease token"))?
-        };
-        let disk = match quota_store {
-            Some(store) => store.quota_mutation_fence_disk(&request.disk).await,
-            None => self
-                .find_disk(&request.disk)
-                .await?
-                .ok_or_else(|| DiskError::other("cannot find disk")),
-        };
-        let result = match disk {
-            Ok(disk) => disk.release_snapshot_lease(&request.volume, &request.path, token).await,
-            Err(err) => Err(err),
-        };
-        match result {
-            Ok(()) => Ok(Response::new(SnapshotLeaseMutationResponse {
-                success: true,
-                error: None,
-            })),
-            Err(err) => Ok(Response::new(SnapshotLeaseMutationResponse {
-                success: false,
-                error: Some(err.into()),
-            })),
-        }
-    }
-
-    pub(super) async fn handle_disk_info(&self, request: Request<DiskInfoRequest>) -> Result<Response<DiskInfoResponse>, Status> {
-        use crate::storage::storage_api::ecstore_disk::{
-            MULTIPART_INDEX_RPC_MAX_BYTES, MULTIPART_INDEX_RPC_MAX_REQUEST_BYTES, MultipartIndexRpcReply,
-            MultipartIndexRpcRequest,
-        };
-        // Keep ordinary DiskInfo unchanged. Only the explicit additive operation
-        // opts into a fresh, signed candidate page; it never uses the info cache.
-        let is_index_request = serde_json::from_str::<serde_json::Value>(&request.get_ref().opts)
-            .is_ok_and(|value| value.get("multipart_index").is_some());
-        if is_index_request {
-            if request.get_ref().opts.len() > MULTIPART_INDEX_RPC_MAX_REQUEST_BYTES {
-                return Err(Status::resource_exhausted("multipart index options limit"));
-            }
-            // Decode the original bytes so duplicate fields also fail strict
-            // deserialization instead of being collapsed by a JSON value map.
-            let index_request: MultipartIndexRpcRequest = serde_json::from_str(&request.get_ref().opts)
-                .map_err(|_| Status::invalid_argument("invalid multipart index request"))?;
-            let canonical = index_request
-                .canonical_request(&request.get_ref().disk)
-                .map_err(|_| Status::invalid_argument("invalid multipart index request"))?;
-            verify_tonic_canonical_body_digest(&request, &canonical)
-                .map_err(|_| Status::unauthenticated("multipart index request authentication failed"))?;
-            let target = &request.get_ref().disk;
-            let Some(disk) = self.find_disk(target).await? else {
-                return Err(Status::not_found("multipart index disk unavailable"));
-            };
-            let query = &index_request.multipart_index;
-            let page = match disk.list_multipart_index_roots(&query.bucket, query.marker.as_deref()).await {
-                Ok(page) => page,
-                Err(error) => {
-                    return Ok(Response::new(DiskInfoResponse {
-                        success: false,
-                        disk_info: String::new(),
-                        error: Some(error.into()),
-                    }));
+    ) -> BoxFuture<'a, Result<Response<SnapshotLeaseMutationResponse>, Status>> {
+        Box::pin(async move {
+            let body = rustfs_protos::canonical_snapshot_lease_release_request_body(request.get_ref());
+            let quota_store = if quota_fence {
+                let topology = verify_quota_mutation_digest(&request, body)?;
+                if request.get_ref().volume != RUSTFS_META_BUCKET || !is_quota_mutation_fence_path(&request.get_ref().path) {
+                    return Err(Status::invalid_argument("quota fence requires its internal mutation fence path"));
                 }
+                Some(Arc::clone(self.quota_store_for_topology(&self.local_mutation_target(), &topology)?))
+            } else {
+                verify_disk_mutation_digest(&request, body, "release_snapshot_lease")?;
+                None
             };
-            let body = index_request
-                .canonical_response(target, &page)
-                .map_err(|_| Status::internal("index response encoding failed"))?;
-            let proof = crate::storage::storage_api::sign_tonic_rpc_response_proof(&body)
-                .map_err(|_| Status::internal("index response authentication unavailable"))?;
-            let reply = MultipartIndexRpcReply {
-                operation: query.operation.clone(),
-                version: query.version,
-                challenge: query.challenge,
-                page,
-                proof,
+            let request = request.into_inner();
+            let token = if request.token.as_ref() == SnapshotLeaseToken::revoke_all().as_bytes() {
+                SnapshotLeaseToken::revoke_all()
+            } else {
+                SnapshotLeaseToken::from_slice(&request.token).map_err(|_| Status::invalid_argument("invalid lease token"))?
             };
-            let encoded = serde_json::to_string(&reply).map_err(|_| Status::internal("index response encoding failed"))?;
-            if encoded.len() > MULTIPART_INDEX_RPC_MAX_BYTES {
-                return Err(Status::resource_exhausted("multipart index response limit"));
-            }
-            return Ok(Response::new(DiskInfoResponse {
-                success: true,
-                disk_info: encoded,
-                error: None,
-            }));
-        }
-        let request = request.into_inner();
-        if let Some(disk) = self.find_disk(&request.disk).await? {
-            let opts = match serde_json::from_str::<DiskInfoOptions>(&request.opts) {
-                Ok(opts) => opts,
-                Err(err) => {
-                    return Ok(Response::new(DiskInfoResponse {
-                        success: false,
-                        disk_info: "".to_string(),
-                        error: Some(DiskError::other(format!("decode DiskInfoOptions failed: {err}")).into()),
-                    }));
-                }
+            let disk = match quota_store {
+                Some(store) => store.quota_mutation_fence_disk(&request.disk).await,
+                None => self
+                    .find_disk(&request.disk)
+                    .await?
+                    .ok_or_else(|| DiskError::other("cannot find disk")),
             };
-            match disk.disk_info(&opts).await {
-                Ok(disk_info) => match serde_json::to_string(&disk_info) {
-                    Ok(disk_info) => Ok(Response::new(DiskInfoResponse {
-                        success: true,
-                        disk_info,
-                        error: None,
-                    })),
-                    Err(err) => Ok(Response::new(DiskInfoResponse {
-                        success: false,
-                        disk_info: "".to_string(),
-                        error: Some(DiskError::other(format!("encode data failed: {err}")).into()),
-                    })),
-                },
-                Err(err) => Ok(Response::new(DiskInfoResponse {
-                    success: false,
-                    disk_info: "".to_string(),
-                    error: Some(err.into()),
-                })),
-            }
-        } else {
-            Ok(Response::new(DiskInfoResponse {
-                success: false,
-                disk_info: "".to_string(),
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
-        }
-    }
-
-    pub(super) async fn handle_delete_volume(
-        &self,
-        request: Request<DeleteVolumeRequest>,
-    ) -> Result<Response<DeleteVolumeResponse>, Status> {
-        verify_disk_mutation_digest(
-            &request,
-            rustfs_protos::canonical_delete_volume_request_body(request.get_ref()),
-            "delete_volume",
-        )?;
-        let request = request.into_inner();
-        if let Some(disk) = self.find_disk(&request.disk).await? {
-            match disk.delete_volume(&request.volume, request.force).await {
-                Ok(_) => Ok(Response::new(DeleteVolumeResponse {
+            let result = match disk {
+                Ok(disk) => disk.release_snapshot_lease(&request.volume, &request.path, token).await,
+                Err(err) => Err(err),
+            };
+            match result {
+                Ok(()) => Ok(Response::new(SnapshotLeaseMutationResponse {
                     success: true,
                     error: None,
                 })),
-                Err(err) => Ok(Response::new(DeleteVolumeResponse {
+                Err(err) => Ok(Response::new(SnapshotLeaseMutationResponse {
                     success: false,
                     error: Some(err.into()),
                 })),
             }
-        } else {
-            Ok(Response::new(DeleteVolumeResponse {
-                success: false,
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
-        }
+        })
     }
 
-    pub(super) async fn handle_read_multiple(
-        &self,
+    pub(super) fn handle_disk_info<'a>(
+        &'a self,
+        request: Request<DiskInfoRequest>,
+    ) -> BoxFuture<'a, Result<Response<DiskInfoResponse>, Status>> {
+        Box::pin(async move {
+            use crate::storage::storage_api::ecstore_disk::{
+                MULTIPART_INDEX_RPC_MAX_BYTES, MULTIPART_INDEX_RPC_MAX_REQUEST_BYTES, MultipartIndexRpcReply,
+                MultipartIndexRpcRequest,
+            };
+            // Keep ordinary DiskInfo unchanged. Only the explicit additive operation
+            // opts into a fresh, signed candidate page; it never uses the info cache.
+            let is_index_request = serde_json::from_str::<serde_json::Value>(&request.get_ref().opts)
+                .is_ok_and(|value| value.get("multipart_index").is_some());
+            if is_index_request {
+                if request.get_ref().opts.len() > MULTIPART_INDEX_RPC_MAX_REQUEST_BYTES {
+                    return Err(Status::resource_exhausted("multipart index options limit"));
+                }
+                // Decode the original bytes so duplicate fields also fail strict
+                // deserialization instead of being collapsed by a JSON value map.
+                let index_request: MultipartIndexRpcRequest = serde_json::from_str(&request.get_ref().opts)
+                    .map_err(|_| Status::invalid_argument("invalid multipart index request"))?;
+                let canonical = index_request
+                    .canonical_request(&request.get_ref().disk)
+                    .map_err(|_| Status::invalid_argument("invalid multipart index request"))?;
+                verify_tonic_canonical_body_digest(&request, &canonical)
+                    .map_err(|_| Status::unauthenticated("multipart index request authentication failed"))?;
+                let target = &request.get_ref().disk;
+                let Some(disk) = self.find_disk(target).await? else {
+                    return Err(Status::not_found("multipart index disk unavailable"));
+                };
+                let query = &index_request.multipart_index;
+                let page = match disk.list_multipart_index_roots(&query.bucket, query.marker.as_deref()).await {
+                    Ok(page) => page,
+                    Err(error) => {
+                        return Ok(Response::new(DiskInfoResponse {
+                            success: false,
+                            disk_info: String::new(),
+                            error: Some(error.into()),
+                        }));
+                    }
+                };
+                let body = index_request
+                    .canonical_response(target, &page)
+                    .map_err(|_| Status::internal("index response encoding failed"))?;
+                let proof = crate::storage::storage_api::sign_tonic_rpc_response_proof(&body)
+                    .map_err(|_| Status::internal("index response authentication unavailable"))?;
+                let reply = MultipartIndexRpcReply {
+                    operation: query.operation.clone(),
+                    version: query.version,
+                    challenge: query.challenge,
+                    page,
+                    proof,
+                };
+                let encoded = serde_json::to_string(&reply).map_err(|_| Status::internal("index response encoding failed"))?;
+                if encoded.len() > MULTIPART_INDEX_RPC_MAX_BYTES {
+                    return Err(Status::resource_exhausted("multipart index response limit"));
+                }
+                return Ok(Response::new(DiskInfoResponse {
+                    success: true,
+                    disk_info: encoded,
+                    error: None,
+                }));
+            }
+            let request = request.into_inner();
+            if let Some(disk) = self.find_disk(&request.disk).await? {
+                let opts = match serde_json::from_str::<DiskInfoOptions>(&request.opts) {
+                    Ok(opts) => opts,
+                    Err(err) => {
+                        return Ok(Response::new(DiskInfoResponse {
+                            success: false,
+                            disk_info: "".to_string(),
+                            error: Some(DiskError::other(format!("decode DiskInfoOptions failed: {err}")).into()),
+                        }));
+                    }
+                };
+                match disk.disk_info(&opts).await {
+                    Ok(disk_info) => match serde_json::to_string(&disk_info) {
+                        Ok(disk_info) => Ok(Response::new(DiskInfoResponse {
+                            success: true,
+                            disk_info,
+                            error: None,
+                        })),
+                        Err(err) => Ok(Response::new(DiskInfoResponse {
+                            success: false,
+                            disk_info: "".to_string(),
+                            error: Some(DiskError::other(format!("encode data failed: {err}")).into()),
+                        })),
+                    },
+                    Err(err) => Ok(Response::new(DiskInfoResponse {
+                        success: false,
+                        disk_info: "".to_string(),
+                        error: Some(err.into()),
+                    })),
+                }
+            } else {
+                Ok(Response::new(DiskInfoResponse {
+                    success: false,
+                    disk_info: "".to_string(),
+                    error: Some(DiskError::other("cannot find disk".to_string()).into()),
+                }))
+            }
+        })
+    }
+
+    pub(super) fn handle_delete_volume<'a>(
+        &'a self,
+        request: Request<DeleteVolumeRequest>,
+    ) -> BoxFuture<'a, Result<Response<DeleteVolumeResponse>, Status>> {
+        Box::pin(async move {
+            verify_disk_mutation_digest(
+                &request,
+                rustfs_protos::canonical_delete_volume_request_body(request.get_ref()),
+                "delete_volume",
+            )?;
+            let request = request.into_inner();
+            if let Some(disk) = self.find_disk(&request.disk).await? {
+                match disk.delete_volume(&request.volume, request.force).await {
+                    Ok(_) => Ok(Response::new(DeleteVolumeResponse {
+                        success: true,
+                        error: None,
+                    })),
+                    Err(err) => Ok(Response::new(DeleteVolumeResponse {
+                        success: false,
+                        error: Some(err.into()),
+                    })),
+                }
+            } else {
+                Ok(Response::new(DeleteVolumeResponse {
+                    success: false,
+                    error: Some(DiskError::other("cannot find disk".to_string()).into()),
+                }))
+            }
+        })
+    }
+
+    pub(super) fn handle_read_multiple<'a>(
+        &'a self,
         request: Request<ReadMultipleRequest>,
-    ) -> Result<Response<ReadMultipleResponse>, Status> {
-        let _duration = InternodeRpcDurationGuard::handler(INTERNODE_OPERATION_GRPC_READ_MULTIPLE);
-        let request = request.into_inner();
-        if let Some(disk) = self.find_disk(&request.disk).await? {
-            let read_multiple_req = match decode_msgpack_or_json::<ReadMultipleReq>(
-                &request.read_multiple_req_bin,
-                &request.read_multiple_req,
-                "ReadMultipleReq",
-            ) {
-                Ok(read_multiple_req) => read_multiple_req,
-                Err(err) => {
-                    return Ok(Response::new(ReadMultipleResponse {
+    ) -> BoxFuture<'a, Result<Response<ReadMultipleResponse>, Status>> {
+        Box::pin(async move {
+            let _duration = InternodeRpcDurationGuard::handler(INTERNODE_OPERATION_GRPC_READ_MULTIPLE);
+            let request = request.into_inner();
+            if let Some(disk) = self.find_disk(&request.disk).await? {
+                let read_multiple_req = match decode_msgpack_or_json::<ReadMultipleReq>(
+                    &request.read_multiple_req_bin,
+                    &request.read_multiple_req,
+                    "ReadMultipleReq",
+                ) {
+                    Ok(read_multiple_req) => read_multiple_req,
+                    Err(err) => {
+                        return Ok(Response::new(ReadMultipleResponse {
+                            success: false,
+                            read_multiple_resps: Vec::new(),
+                            read_multiple_resps_bin: Vec::new(),
+                            error: Some(DiskError::other(format!("decode ReadMultipleReq failed: {err}")).into()),
+                        }));
+                    }
+                };
+                match disk.read_multiple(read_multiple_req).await {
+                    Ok(read_multiple_resps) => {
+                        let (read_multiple_resps, read_multiple_resps_bin) =
+                            match encode_read_multiple_response_payloads(&read_multiple_resps) {
+                                Ok(payloads) => payloads,
+                                Err(err) => {
+                                    return Ok(Response::new(ReadMultipleResponse {
+                                        success: false,
+                                        read_multiple_resps: Vec::new(),
+                                        read_multiple_resps_bin: Vec::new(),
+                                        error: Some(err.into()),
+                                    }));
+                                }
+                            };
+
+                        Ok(Response::new(ReadMultipleResponse {
+                            success: true,
+                            read_multiple_resps,
+                            read_multiple_resps_bin,
+                            error: None,
+                        }))
+                    }
+                    Err(err) => Ok(Response::new(ReadMultipleResponse {
                         success: false,
                         read_multiple_resps: Vec::new(),
                         read_multiple_resps_bin: Vec::new(),
-                        error: Some(DiskError::other(format!("decode ReadMultipleReq failed: {err}")).into()),
-                    }));
+                        error: Some(err.into()),
+                    })),
                 }
-            };
-            match disk.read_multiple(read_multiple_req).await {
-                Ok(read_multiple_resps) => {
-                    let (read_multiple_resps, read_multiple_resps_bin) =
-                        match encode_read_multiple_response_payloads(&read_multiple_resps) {
-                            Ok(payloads) => payloads,
-                            Err(err) => {
-                                return Ok(Response::new(ReadMultipleResponse {
-                                    success: false,
-                                    read_multiple_resps: Vec::new(),
-                                    read_multiple_resps_bin: Vec::new(),
-                                    error: Some(err.into()),
-                                }));
-                            }
-                        };
-
-                    Ok(Response::new(ReadMultipleResponse {
-                        success: true,
-                        read_multiple_resps,
-                        read_multiple_resps_bin,
-                        error: None,
-                    }))
-                }
-                Err(err) => Ok(Response::new(ReadMultipleResponse {
+            } else {
+                Ok(Response::new(ReadMultipleResponse {
                     success: false,
                     read_multiple_resps: Vec::new(),
                     read_multiple_resps_bin: Vec::new(),
-                    error: Some(err.into()),
-                })),
+                    error: Some(DiskError::other("cannot find disk".to_string()).into()),
+                }))
             }
-        } else {
-            Ok(Response::new(ReadMultipleResponse {
-                success: false,
-                read_multiple_resps: Vec::new(),
-                read_multiple_resps_bin: Vec::new(),
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
-        }
+        })
     }
 
-    pub(super) async fn handle_batch_read_version(
-        &self,
+    pub(super) fn handle_batch_read_version<'a>(
+        &'a self,
         request: Request<BatchReadVersionRequest>,
-    ) -> Result<Response<BatchReadVersionResponse>, Status> {
-        let _duration = InternodeRpcDurationGuard::handler(INTERNODE_OPERATION_GRPC_BATCH_READ_VERSION);
-        let attribution_enabled = rustfs_io_metrics::get_stage_metrics_enabled();
-        let request = request.into_inner();
-        if attribution_enabled {
-            let metrics = global_internode_metrics();
-            metrics.record_incoming_request_for_operation_and_backend(
-                INTERNODE_OPERATION_GRPC_BATCH_READ_VERSION,
-                INTERNODE_TRANSPORT_BACKEND_GRPC,
-            );
-            metrics.record_recv_bytes_for_operation_and_backend(
-                INTERNODE_OPERATION_GRPC_BATCH_READ_VERSION,
-                INTERNODE_TRANSPORT_BACKEND_GRPC,
-                request
-                    .disk
-                    .len()
-                    .saturating_add(request.batch_read_version_req.len())
-                    .saturating_add(request.batch_read_version_req_bin.len()),
-            );
-        }
-        if let Some(disk) = self.find_disk(&request.disk).await? {
-            let decode_started = internode_stage_timer(attribution_enabled);
-            let decoded_batch_read_version_req: DecodedRpcPayload<BatchReadVersionReq> = match decode_msgpack_or_json_with_source(
-                &request.batch_read_version_req_bin,
-                &request.batch_read_version_req,
-                "BatchReadVersionReq",
-            ) {
-                Ok(batch_read_version_req) => {
-                    record_batch_read_version_stage(INTERNODE_STAGE_BATCH_READ_VERSION_REQUEST_DECODE, decode_started);
-                    batch_read_version_req
-                }
-                Err(err) => {
-                    record_batch_read_version_stage(INTERNODE_STAGE_BATCH_READ_VERSION_REQUEST_DECODE, decode_started);
+    ) -> BoxFuture<'a, Result<Response<BatchReadVersionResponse>, Status>> {
+        Box::pin(async move {
+            let _duration = InternodeRpcDurationGuard::handler(INTERNODE_OPERATION_GRPC_BATCH_READ_VERSION);
+            let attribution_enabled = rustfs_io_metrics::get_stage_metrics_enabled();
+            let request = request.into_inner();
+            if attribution_enabled {
+                let metrics = global_internode_metrics();
+                metrics.record_incoming_request_for_operation_and_backend(
+                    INTERNODE_OPERATION_GRPC_BATCH_READ_VERSION,
+                    INTERNODE_TRANSPORT_BACKEND_GRPC,
+                );
+                metrics.record_recv_bytes_for_operation_and_backend(
+                    INTERNODE_OPERATION_GRPC_BATCH_READ_VERSION,
+                    INTERNODE_TRANSPORT_BACKEND_GRPC,
+                    request
+                        .disk
+                        .len()
+                        .saturating_add(request.batch_read_version_req.len())
+                        .saturating_add(request.batch_read_version_req_bin.len()),
+                );
+            }
+            if let Some(disk) = self.find_disk(&request.disk).await? {
+                let decode_started = internode_stage_timer(attribution_enabled);
+                let decoded_batch_read_version_req: DecodedRpcPayload<BatchReadVersionReq> =
+                    match decode_msgpack_or_json_with_source(
+                        &request.batch_read_version_req_bin,
+                        &request.batch_read_version_req,
+                        "BatchReadVersionReq",
+                    ) {
+                        Ok(batch_read_version_req) => {
+                            record_batch_read_version_stage(INTERNODE_STAGE_BATCH_READ_VERSION_REQUEST_DECODE, decode_started);
+                            batch_read_version_req
+                        }
+                        Err(err) => {
+                            record_batch_read_version_stage(INTERNODE_STAGE_BATCH_READ_VERSION_REQUEST_DECODE, decode_started);
+                            return Ok(Response::new(BatchReadVersionResponse {
+                                success: false,
+                                batch_read_version_resps: Vec::new(),
+                                batch_read_version_resps_bin: Vec::new(),
+                                error: Some(DiskError::other(format!("decode BatchReadVersionReq failed: {err}")).into()),
+                            }));
+                        }
+                    };
+                let request_decoded_from_msgpack = decoded_batch_read_version_req.from_msgpack;
+                let batch_read_version_req = decoded_batch_read_version_req.value;
+
+                if let Err(err) = validate_batch_read_version_item_count(batch_read_version_req.items.len()) {
                     return Ok(Response::new(BatchReadVersionResponse {
                         success: false,
                         batch_read_version_resps: Vec::new(),
                         batch_read_version_resps_bin: Vec::new(),
-                        error: Some(DiskError::other(format!("decode BatchReadVersionReq failed: {err}")).into()),
+                        error: Some(err.into()),
                     }));
                 }
-            };
-            let request_decoded_from_msgpack = decoded_batch_read_version_req.from_msgpack;
-            let batch_read_version_req = decoded_batch_read_version_req.value;
 
-            if let Err(err) = validate_batch_read_version_item_count(batch_read_version_req.items.len()) {
-                return Ok(Response::new(BatchReadVersionResponse {
+                let disk_read_started = internode_stage_timer(attribution_enabled);
+                match disk.batch_read_version(batch_read_version_req).await {
+                    Ok(batch_read_version_resps) => {
+                        record_batch_read_version_stage(INTERNODE_STAGE_BATCH_READ_VERSION_DISK_READ, disk_read_started);
+                        let (batch_read_version_resps, batch_read_version_resps_bin) =
+                            match encode_batch_read_version_response_payloads(
+                                &batch_read_version_resps,
+                                request_decoded_from_msgpack,
+                            ) {
+                                Ok(payloads) => payloads,
+                                Err(err) => {
+                                    return Ok(Response::new(BatchReadVersionResponse {
+                                        success: false,
+                                        batch_read_version_resps: Vec::new(),
+                                        batch_read_version_resps_bin: Vec::new(),
+                                        error: Some(err.into()),
+                                    }));
+                                }
+                            };
+
+                        Ok(Response::new(BatchReadVersionResponse {
+                            success: true,
+                            batch_read_version_resps,
+                            batch_read_version_resps_bin,
+                            error: None,
+                        }))
+                    }
+                    Err(err) => {
+                        record_batch_read_version_stage(INTERNODE_STAGE_BATCH_READ_VERSION_DISK_READ, disk_read_started);
+                        Ok(Response::new(BatchReadVersionResponse {
+                            success: false,
+                            batch_read_version_resps: Vec::new(),
+                            batch_read_version_resps_bin: Vec::new(),
+                            error: Some(err.into()),
+                        }))
+                    }
+                }
+            } else {
+                Ok(Response::new(BatchReadVersionResponse {
                     success: false,
                     batch_read_version_resps: Vec::new(),
                     batch_read_version_resps_bin: Vec::new(),
-                    error: Some(err.into()),
-                }));
+                    error: Some(DiskError::other("cannot find disk".to_string()).into()),
+                }))
             }
-
-            let disk_read_started = internode_stage_timer(attribution_enabled);
-            match disk.batch_read_version(batch_read_version_req).await {
-                Ok(batch_read_version_resps) => {
-                    record_batch_read_version_stage(INTERNODE_STAGE_BATCH_READ_VERSION_DISK_READ, disk_read_started);
-                    let (batch_read_version_resps, batch_read_version_resps_bin) =
-                        match encode_batch_read_version_response_payloads(&batch_read_version_resps, request_decoded_from_msgpack)
-                        {
-                            Ok(payloads) => payloads,
-                            Err(err) => {
-                                return Ok(Response::new(BatchReadVersionResponse {
-                                    success: false,
-                                    batch_read_version_resps: Vec::new(),
-                                    batch_read_version_resps_bin: Vec::new(),
-                                    error: Some(err.into()),
-                                }));
-                            }
-                        };
-
-                    Ok(Response::new(BatchReadVersionResponse {
-                        success: true,
-                        batch_read_version_resps,
-                        batch_read_version_resps_bin,
-                        error: None,
-                    }))
-                }
-                Err(err) => {
-                    record_batch_read_version_stage(INTERNODE_STAGE_BATCH_READ_VERSION_DISK_READ, disk_read_started);
-                    Ok(Response::new(BatchReadVersionResponse {
-                        success: false,
-                        batch_read_version_resps: Vec::new(),
-                        batch_read_version_resps_bin: Vec::new(),
-                        error: Some(err.into()),
-                    }))
-                }
-            }
-        } else {
-            Ok(Response::new(BatchReadVersionResponse {
-                success: false,
-                batch_read_version_resps: Vec::new(),
-                batch_read_version_resps_bin: Vec::new(),
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
-        }
+        })
     }
 
-    pub(super) async fn handle_guarded_delete_versions(
-        &self,
+    pub(super) fn handle_guarded_delete_versions<'a>(
+        &'a self,
         request: Request<GuardedDeleteVersionsRequest>,
-    ) -> Result<Response<DeleteVersionsResponse>, Status> {
-        if request.get_ref().payload.len() > rustfs_protos::DELETE_RECOVERY_MAX_PAYLOAD_BYTES {
-            return Err(Status::resource_exhausted("guarded delete payload exceeds limit"));
-        }
-        let body = rustfs_protos::canonical_guarded_delete_versions_request_body(request.get_ref())
-            .map_err(|_| Status::invalid_argument("invalid guarded delete body length"))?;
-        verify_tonic_canonical_body_digest(&request, &body)
-            .map_err(|_| Status::permission_denied("guarded delete requires body-bound v2 authentication"))?;
-        let request = request.into_inner();
-        let disk = self
-            .find_disk(&request.disk)
-            .await?
-            .ok_or_else(|| Status::not_found("cannot find disk"))?;
-        if request.probe_only {
-            if !request.payload.is_empty() || !request.volume.is_empty() {
-                return Err(Status::invalid_argument("guarded capability probe must have no mutation payload"));
+    ) -> BoxFuture<'a, Result<Response<DeleteVersionsResponse>, Status>> {
+        Box::pin(async move {
+            if request.get_ref().payload.len() > rustfs_protos::DELETE_RECOVERY_MAX_PAYLOAD_BYTES {
+                return Err(Status::resource_exhausted("guarded delete payload exceeds limit"));
             }
-            if let Err(error) = disk.supports_guarded_delete_versions().await {
-                return Ok(Response::new(DeleteVersionsResponse {
-                    success: false,
-                    errors: Vec::new(),
-                    error: Some(error.into()),
-                    item_errors: Vec::new(),
-                }));
-            }
-            return Ok(Response::new(DeleteVersionsResponse {
-                success: true,
-                errors: Vec::new(),
-                error: None,
-                item_errors: Vec::new(),
-            }));
-        }
-        let payload: GuardedDeleteVersionsPayload = rustfs_protos::decode_delete_recovery_payload(&request.payload)
-            .map_err(|_| Status::invalid_argument("invalid guarded delete payload"))?;
-        payload
-            .validate()
-            .map_err(|_| Status::invalid_argument("invalid guarded delete options or batch"))?;
-        let (errors, item_errors) = encode_delete_versions_errors(
-            disk.delete_versions_guarded_recoverable(&request.volume, payload.versions, payload.opts)
-                .await,
-        );
-        Ok(Response::new(DeleteVersionsResponse {
-            success: true,
-            errors,
-            error: None,
-            item_errors,
-        }))
-    }
-
-    pub(super) async fn handle_delete_versions(
-        &self,
-        request: Request<DeleteVersionsRequest>,
-    ) -> Result<Response<DeleteVersionsResponse>, Status> {
-        verify_disk_mutation_digest(
-            &request,
-            rustfs_protos::canonical_delete_versions_request_body(request.get_ref()),
-            "delete_versions",
-        )?;
-        let request = request.into_inner();
-        if let Some(disk) = self.find_disk(&request.disk).await? {
-            let versions = match decode_delete_versions_request_versions(&request) {
-                Ok(versions) => versions,
-                Err(err) => {
+            let body = rustfs_protos::canonical_guarded_delete_versions_request_body(request.get_ref())
+                .map_err(|_| Status::invalid_argument("invalid guarded delete body length"))?;
+            verify_tonic_canonical_body_digest(&request, &body)
+                .map_err(|_| Status::permission_denied("guarded delete requires body-bound v2 authentication"))?;
+            let request = request.into_inner();
+            let disk = self
+                .find_disk(&request.disk)
+                .await?
+                .ok_or_else(|| Status::not_found("cannot find disk"))?;
+            if request.probe_only {
+                if !request.payload.is_empty() || !request.volume.is_empty() {
+                    return Err(Status::invalid_argument("guarded capability probe must have no mutation payload"));
+                }
+                if let Err(error) = disk.supports_guarded_delete_versions().await {
                     return Ok(Response::new(DeleteVersionsResponse {
                         success: false,
                         errors: Vec::new(),
-                        error: Some(err.into()),
+                        error: Some(error.into()),
                         item_errors: Vec::new(),
                     }));
                 }
-            };
-            let opts = match decode_msgpack_or_json::<DeleteOptions>(&request.opts_bin, &request.opts, "DeleteOptions") {
-                Ok(opts) => opts,
-                Err(err) => {
-                    return Ok(Response::new(DeleteVersionsResponse {
-                        success: false,
-                        errors: Vec::new(),
-                        error: Some(DiskError::other(format!("decode DeleteOptions failed: {err}")).into()),
-                        item_errors: Vec::new(),
-                    }));
-                }
-            };
-
-            if rejects_legacy_delete_transaction(&request.volume, &opts) {
                 return Ok(Response::new(DeleteVersionsResponse {
-                    success: false,
+                    success: true,
                     errors: Vec::new(),
-                    error: Some(DiskError::UnsupportedDisk.into()),
+                    error: None,
                     item_errors: Vec::new(),
                 }));
             }
-            let (errors, item_errors) =
-                encode_delete_versions_errors(disk.delete_versions(&request.volume, versions, opts).await);
-
+            let payload: GuardedDeleteVersionsPayload = rustfs_protos::decode_delete_recovery_payload(&request.payload)
+                .map_err(|_| Status::invalid_argument("invalid guarded delete payload"))?;
+            payload
+                .validate()
+                .map_err(|_| Status::invalid_argument("invalid guarded delete options or batch"))?;
+            let (errors, item_errors) = encode_delete_versions_errors(
+                disk.delete_versions_guarded_recoverable(&request.volume, payload.versions, payload.opts)
+                    .await,
+            );
             Ok(Response::new(DeleteVersionsResponse {
                 success: true,
                 errors,
                 error: None,
                 item_errors,
             }))
-        } else {
-            Ok(Response::new(DeleteVersionsResponse {
-                success: false,
-                errors: Vec::new(),
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-                item_errors: Vec::new(),
-            }))
-        }
+        })
     }
 
-    pub(super) async fn handle_delete_version(
-        &self,
-        request: Request<DeleteVersionRequest>,
-        method: DeleteVersionRpc,
-    ) -> Result<Response<DeleteVersionResponse>, Status> {
-        let require_marker_condition = method == DeleteVersionRpc::RetiredMarker;
-        let pool_meta_undo = method == DeleteVersionRpc::PoolUndo;
-        if !request.get_ref().bucket_incarnation_id.is_empty()
-            && !request
-                .metadata()
-                .get("x-rustfs-content-sha256")
-                .and_then(|value| value.to_str().ok())
-                .is_some_and(|value| value != "UNSIGNED-PAYLOAD")
-        {
-            return Err(Status::permission_denied("incarnation-bound delete requires a body-bound digest"));
-        }
-        if pool_meta_undo || method == DeleteVersionRpc::FailedOverwrite {
-            let body = rustfs_protos::canonical_delete_version_request_body(request.get_ref())
-                .map_err(|_| Status::invalid_argument("invalid protected undo body length"))?;
-            verify_tonic_canonical_body_digest(&request, &body)
-                .map_err(|_| Status::permission_denied("protected undo requires body-bound v2 authentication"))?;
-        } else {
+    pub(super) fn handle_delete_versions<'a>(
+        &'a self,
+        request: Request<DeleteVersionsRequest>,
+    ) -> BoxFuture<'a, Result<Response<DeleteVersionsResponse>, Status>> {
+        Box::pin(async move {
             verify_disk_mutation_digest(
                 &request,
-                rustfs_protos::canonical_delete_version_request_body(request.get_ref()),
-                "delete_version",
+                rustfs_protos::canonical_delete_versions_request_body(request.get_ref()),
+                "delete_versions",
             )?;
-        }
-        if require_marker_condition
-            && Uuid::from_slice(&request.get_ref().bucket_incarnation_id)
-                .ok()
-                .filter(|id| !id.is_nil())
-                .is_none()
-        {
-            return Err(Status::invalid_argument("retired marker deletion requires a non-nil bucket incarnation"));
-        }
-        let envelope = request;
-        let request = envelope.get_ref();
-        let file_info = match decode_msgpack_or_json::<FileInfo>(&request.file_info_bin, &request.file_info, "FileInfo") {
-            Ok(file_info) => file_info,
-            Err(err) => {
-                return Ok(Response::new(DeleteVersionResponse {
-                    success: false,
-                    raw_file_info: "".to_string(),
-                    error: Some(DiskError::other(format!("decode FileInfo failed: {err}")).into()),
-                }));
-            }
-        };
-        let opts = match decode_msgpack_or_json::<DeleteOptions>(&request.opts_bin, &request.opts, "DeleteOptions") {
-            Ok(opts) => opts,
-            Err(err) => {
-                return Ok(Response::new(DeleteVersionResponse {
-                    success: false,
-                    raw_file_info: "".to_string(),
-                    error: Some(DiskError::other(format!("decode DeleteOptions failed: {err}")).into()),
-                }));
-            }
-        };
-        let has_pool_meta_cas =
-            rustfs_utils::http::metadata_compat::contains_key_str(&file_info.metadata, POOL_META_NATIVE_CAS_METADATA_SUFFIX);
-        if opts.original_overwrite.is_some() != (method == DeleteVersionRpc::FailedOverwrite) {
-            return Err(Status::invalid_argument("original failed-overwrite undo requires UndoFailedOverwrite"));
-        }
-        if opts.expected_overwrite.is_some() {
-            let body = rustfs_protos::canonical_delete_version_request_body(request)
-                .map_err(|_| Status::invalid_argument("invalid overwrite rollback body"))?;
-            verify_tonic_canonical_body_digest(&envelope, &body)
-                .map_err(|_| Status::permission_denied("overwrite rollback requires body-bound v2 authentication"))?;
-        }
-        if opts.expected_overwrite.is_some() && request.bucket_incarnation_id.is_empty() {
-            return Err(Status::invalid_argument("overwrite repair requires a bucket incarnation"));
-        }
-        if has_pool_meta_cas != pool_meta_undo {
-            return Err(Status::invalid_argument("protected pool metadata undo requires UndoPoolMetaWrite"));
-        }
-        if pool_meta_undo
-            && (request.volume != RUSTFS_META_BUCKET
-                || request.path != "pool.bin"
-                || !opts.undo_write
-                || opts.undo_delete
-                || request.force_del_marker
-                || require_marker_condition
-                || !request.bucket_incarnation_id.is_empty()
-                || request.file_info_bin.is_empty()
-                || request.opts_bin.is_empty())
-        {
-            return Err(Status::invalid_argument("invalid native pool metadata undo scope"));
-        }
-        if rejects_legacy_delete_transaction(&request.volume, &opts) {
-            return Ok(Response::new(DeleteVersionResponse {
-                success: false,
-                raw_file_info: String::new(),
-                error: Some(DiskError::UnsupportedDisk.into()),
-            }));
-        }
-        if require_marker_condition && opts.expected_delete_marker.is_none() {
-            return Err(Status::invalid_argument("retired marker deletion requires a marker precondition"));
-        }
-        if opts.expected_delete_marker.is_some()
-            && (request.force_del_marker
-                || opts.undo_write
-                || opts.undo_delete
-                || opts.recursive
-                || opts.immediate
-                || opts.old_data_dir.is_some())
-        {
-            return Err(Status::invalid_argument(
-                "retired marker preconditions cannot be combined with other mutations",
-            ));
-        }
-        let result = if !request.bucket_incarnation_id.is_empty() {
-            let expected = Uuid::from_slice(&request.bucket_incarnation_id)
-                .ok()
-                .filter(|id| !id.is_nil())
-                .ok_or_else(|| Status::invalid_argument("bucket incarnation must be a non-nil UUID"))?;
-            let LocalMutationTarget::Ready(store) = self.local_mutation_target() else {
-                return Err(Status::failed_precondition("bucket heal requires a ready storage instance"));
-            };
-            store
-                .delete_local_version_at_incarnation(
-                    &request.disk,
-                    (&request.volume, &request.path),
-                    file_info,
-                    request.force_del_marker,
-                    opts,
-                    expected,
-                )
-                .await
-        } else if opts.undo_write {
-            if request.force_del_marker {
-                Err(DiskError::other("undo_write cannot force a delete marker"))
-            } else {
-                let target = self.local_mutation_target();
-                target
-                    .undo_local_write(&request.disk, &request.volume, &request.path, file_info, opts)
-                    .await
-            }
-        } else if let Some(disk) = self.find_disk(&request.disk).await? {
-            disk.delete_version(&request.volume, &request.path, file_info, request.force_del_marker, opts)
-                .await
-        } else {
-            Err(DiskError::other("cannot find disk"))
-        };
-        match result {
-            Ok(raw_file_info) => match serde_json::to_string(&raw_file_info) {
-                Ok(raw_file_info) => Ok(Response::new(DeleteVersionResponse {
+            let request = request.into_inner();
+            if let Some(disk) = self.find_disk(&request.disk).await? {
+                let versions = match decode_delete_versions_request_versions(&request) {
+                    Ok(versions) => versions,
+                    Err(err) => {
+                        return Ok(Response::new(DeleteVersionsResponse {
+                            success: false,
+                            errors: Vec::new(),
+                            error: Some(err.into()),
+                            item_errors: Vec::new(),
+                        }));
+                    }
+                };
+                let opts = match decode_msgpack_or_json::<DeleteOptions>(&request.opts_bin, &request.opts, "DeleteOptions") {
+                    Ok(opts) => opts,
+                    Err(err) => {
+                        return Ok(Response::new(DeleteVersionsResponse {
+                            success: false,
+                            errors: Vec::new(),
+                            error: Some(DiskError::other(format!("decode DeleteOptions failed: {err}")).into()),
+                            item_errors: Vec::new(),
+                        }));
+                    }
+                };
+
+                if rejects_legacy_delete_transaction(&request.volume, &opts) {
+                    return Ok(Response::new(DeleteVersionsResponse {
+                        success: false,
+                        errors: Vec::new(),
+                        error: Some(DiskError::UnsupportedDisk.into()),
+                        item_errors: Vec::new(),
+                    }));
+                }
+                let (errors, item_errors) =
+                    encode_delete_versions_errors(disk.delete_versions(&request.volume, versions, opts).await);
+
+                Ok(Response::new(DeleteVersionsResponse {
                     success: true,
-                    raw_file_info,
+                    errors,
                     error: None,
-                })),
+                    item_errors,
+                }))
+            } else {
+                Ok(Response::new(DeleteVersionsResponse {
+                    success: false,
+                    errors: Vec::new(),
+                    error: Some(DiskError::other("cannot find disk".to_string()).into()),
+                    item_errors: Vec::new(),
+                }))
+            }
+        })
+    }
+
+    pub(super) fn handle_delete_version<'a>(
+        &'a self,
+        request: Request<DeleteVersionRequest>,
+        method: DeleteVersionRpc,
+    ) -> BoxFuture<'a, Result<Response<DeleteVersionResponse>, Status>> {
+        Box::pin(async move {
+            let require_marker_condition = method == DeleteVersionRpc::RetiredMarker;
+            let pool_meta_undo = method == DeleteVersionRpc::PoolUndo;
+            if !request.get_ref().bucket_incarnation_id.is_empty()
+                && !request
+                    .metadata()
+                    .get("x-rustfs-content-sha256")
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|value| value != "UNSIGNED-PAYLOAD")
+            {
+                return Err(Status::permission_denied("incarnation-bound delete requires a body-bound digest"));
+            }
+            if pool_meta_undo || method == DeleteVersionRpc::FailedOverwrite {
+                let body = rustfs_protos::canonical_delete_version_request_body(request.get_ref())
+                    .map_err(|_| Status::invalid_argument("invalid protected undo body length"))?;
+                verify_tonic_canonical_body_digest(&request, &body)
+                    .map_err(|_| Status::permission_denied("protected undo requires body-bound v2 authentication"))?;
+            } else {
+                verify_disk_mutation_digest(
+                    &request,
+                    rustfs_protos::canonical_delete_version_request_body(request.get_ref()),
+                    "delete_version",
+                )?;
+            }
+            if require_marker_condition
+                && Uuid::from_slice(&request.get_ref().bucket_incarnation_id)
+                    .ok()
+                    .filter(|id| !id.is_nil())
+                    .is_none()
+            {
+                return Err(Status::invalid_argument("retired marker deletion requires a non-nil bucket incarnation"));
+            }
+            let envelope = request;
+            let request = envelope.get_ref();
+            let file_info = match decode_msgpack_or_json::<FileInfo>(&request.file_info_bin, &request.file_info, "FileInfo") {
+                Ok(file_info) => file_info,
+                Err(err) => {
+                    return Ok(Response::new(DeleteVersionResponse {
+                        success: false,
+                        raw_file_info: "".to_string(),
+                        error: Some(DiskError::other(format!("decode FileInfo failed: {err}")).into()),
+                    }));
+                }
+            };
+            let opts = match decode_msgpack_or_json::<DeleteOptions>(&request.opts_bin, &request.opts, "DeleteOptions") {
+                Ok(opts) => opts,
+                Err(err) => {
+                    return Ok(Response::new(DeleteVersionResponse {
+                        success: false,
+                        raw_file_info: "".to_string(),
+                        error: Some(DiskError::other(format!("decode DeleteOptions failed: {err}")).into()),
+                    }));
+                }
+            };
+            let has_pool_meta_cas =
+                rustfs_utils::http::metadata_compat::contains_key_str(&file_info.metadata, POOL_META_NATIVE_CAS_METADATA_SUFFIX);
+            if opts.original_overwrite.is_some() != (method == DeleteVersionRpc::FailedOverwrite) {
+                return Err(Status::invalid_argument("original failed-overwrite undo requires UndoFailedOverwrite"));
+            }
+            if opts.expected_overwrite.is_some() {
+                let body = rustfs_protos::canonical_delete_version_request_body(request)
+                    .map_err(|_| Status::invalid_argument("invalid overwrite rollback body"))?;
+                verify_tonic_canonical_body_digest(&envelope, &body)
+                    .map_err(|_| Status::permission_denied("overwrite rollback requires body-bound v2 authentication"))?;
+            }
+            if opts.expected_overwrite.is_some() && request.bucket_incarnation_id.is_empty() {
+                return Err(Status::invalid_argument("overwrite repair requires a bucket incarnation"));
+            }
+            if has_pool_meta_cas != pool_meta_undo {
+                return Err(Status::invalid_argument("protected pool metadata undo requires UndoPoolMetaWrite"));
+            }
+            if pool_meta_undo
+                && (request.volume != RUSTFS_META_BUCKET
+                    || request.path != "pool.bin"
+                    || !opts.undo_write
+                    || opts.undo_delete
+                    || request.force_del_marker
+                    || require_marker_condition
+                    || !request.bucket_incarnation_id.is_empty()
+                    || request.file_info_bin.is_empty()
+                    || request.opts_bin.is_empty())
+            {
+                return Err(Status::invalid_argument("invalid native pool metadata undo scope"));
+            }
+            if rejects_legacy_delete_transaction(&request.volume, &opts) {
+                return Ok(Response::new(DeleteVersionResponse {
+                    success: false,
+                    raw_file_info: String::new(),
+                    error: Some(DiskError::UnsupportedDisk.into()),
+                }));
+            }
+            if require_marker_condition && opts.expected_delete_marker.is_none() {
+                return Err(Status::invalid_argument("retired marker deletion requires a marker precondition"));
+            }
+            if opts.expected_delete_marker.is_some()
+                && (request.force_del_marker
+                    || opts.undo_write
+                    || opts.undo_delete
+                    || opts.recursive
+                    || opts.immediate
+                    || opts.old_data_dir.is_some())
+            {
+                return Err(Status::invalid_argument(
+                    "retired marker preconditions cannot be combined with other mutations",
+                ));
+            }
+            let result = if !request.bucket_incarnation_id.is_empty() {
+                let expected = Uuid::from_slice(&request.bucket_incarnation_id)
+                    .ok()
+                    .filter(|id| !id.is_nil())
+                    .ok_or_else(|| Status::invalid_argument("bucket incarnation must be a non-nil UUID"))?;
+                let LocalMutationTarget::Ready(store) = self.local_mutation_target() else {
+                    return Err(Status::failed_precondition("bucket heal requires a ready storage instance"));
+                };
+                store
+                    .delete_local_version_at_incarnation(
+                        &request.disk,
+                        (&request.volume, &request.path),
+                        file_info,
+                        request.force_del_marker,
+                        opts,
+                        expected,
+                    )
+                    .await
+            } else if opts.undo_write {
+                if request.force_del_marker {
+                    Err(DiskError::other("undo_write cannot force a delete marker"))
+                } else {
+                    let target = self.local_mutation_target();
+                    target
+                        .undo_local_write(&request.disk, &request.volume, &request.path, file_info, opts)
+                        .await
+                }
+            } else if let Some(disk) = self.find_disk(&request.disk).await? {
+                disk.delete_version(&request.volume, &request.path, file_info, request.force_del_marker, opts)
+                    .await
+            } else {
+                Err(DiskError::other("cannot find disk"))
+            };
+            match result {
+                Ok(raw_file_info) => match serde_json::to_string(&raw_file_info) {
+                    Ok(raw_file_info) => Ok(Response::new(DeleteVersionResponse {
+                        success: true,
+                        raw_file_info,
+                        error: None,
+                    })),
+                    Err(err) => Ok(Response::new(DeleteVersionResponse {
+                        success: false,
+                        raw_file_info: "".to_string(),
+                        error: Some(DiskError::other(format!("encode data failed: {err}")).into()),
+                    })),
+                },
                 Err(err) => Ok(Response::new(DeleteVersionResponse {
                     success: false,
                     raw_file_info: "".to_string(),
-                    error: Some(DiskError::other(format!("encode data failed: {err}")).into()),
+                    error: Some(err.into()),
                 })),
-            },
-            Err(err) => Ok(Response::new(DeleteVersionResponse {
-                success: false,
-                raw_file_info: "".to_string(),
-                error: Some(err.into()),
-            })),
-        }
+            }
+        })
     }
 
-    pub(super) async fn handle_read_xl(&self, request: Request<ReadXlRequest>) -> Result<Response<ReadXlResponse>, Status> {
-        let request = request.into_inner();
-        if let Some(disk) = self.find_disk(&request.disk).await? {
-            match disk.read_xl(&request.volume, &request.path, request.read_data).await {
-                Ok(raw_file_info) => {
-                    let raw_file_info_json = compat_response_json(&raw_file_info, false);
-                    let raw_file_info_bin = encode_msgpack(&raw_file_info, "RawFileInfo");
-                    match (raw_file_info_json, raw_file_info_bin) {
-                        (Ok(raw_file_info), Ok(raw_file_info_bin)) => Ok(Response::new(ReadXlResponse {
-                            success: true,
-                            raw_file_info,
-                            raw_file_info_bin: raw_file_info_bin.into(),
-                            error: None,
-                        })),
-                        (Err(err), _) => Ok(Response::new(ReadXlResponse {
-                            success: false,
-                            raw_file_info: String::new(),
-                            raw_file_info_bin: Vec::new().into(),
-                            error: Some(DiskError::other(format!("encode data failed: {err}")).into()),
-                        })),
-                        (_, Err(err)) => Ok(Response::new(ReadXlResponse {
-                            success: false,
-                            raw_file_info: String::new(),
-                            raw_file_info_bin: Vec::new().into(),
-                            error: Some(DiskError::other(format!("encode data failed: {err}")).into()),
-                        })),
+    pub(super) fn handle_read_xl<'a>(
+        &'a self,
+        request: Request<ReadXlRequest>,
+    ) -> BoxFuture<'a, Result<Response<ReadXlResponse>, Status>> {
+        Box::pin(async move {
+            let request = request.into_inner();
+            if let Some(disk) = self.find_disk(&request.disk).await? {
+                match disk.read_xl(&request.volume, &request.path, request.read_data).await {
+                    Ok(raw_file_info) => {
+                        let raw_file_info_json = compat_response_json(&raw_file_info, false);
+                        let raw_file_info_bin = encode_msgpack(&raw_file_info, "RawFileInfo");
+                        match (raw_file_info_json, raw_file_info_bin) {
+                            (Ok(raw_file_info), Ok(raw_file_info_bin)) => Ok(Response::new(ReadXlResponse {
+                                success: true,
+                                raw_file_info,
+                                raw_file_info_bin: raw_file_info_bin.into(),
+                                error: None,
+                            })),
+                            (Err(err), _) => Ok(Response::new(ReadXlResponse {
+                                success: false,
+                                raw_file_info: String::new(),
+                                raw_file_info_bin: Vec::new().into(),
+                                error: Some(DiskError::other(format!("encode data failed: {err}")).into()),
+                            })),
+                            (_, Err(err)) => Ok(Response::new(ReadXlResponse {
+                                success: false,
+                                raw_file_info: String::new(),
+                                raw_file_info_bin: Vec::new().into(),
+                                error: Some(DiskError::other(format!("encode data failed: {err}")).into()),
+                            })),
+                        }
                     }
+                    Err(err) => Ok(Response::new(ReadXlResponse {
+                        success: false,
+                        raw_file_info: String::new(),
+                        raw_file_info_bin: Vec::new().into(),
+                        error: Some(err.into()),
+                    })),
                 }
-                Err(err) => Ok(Response::new(ReadXlResponse {
+            } else {
+                Ok(Response::new(ReadXlResponse {
                     success: false,
                     raw_file_info: String::new(),
                     raw_file_info_bin: Vec::new().into(),
-                    error: Some(err.into()),
-                })),
+                    error: Some(DiskError::other("cannot find disk".to_string()).into()),
+                }))
             }
-        } else {
-            Ok(Response::new(ReadXlResponse {
-                success: false,
-                raw_file_info: String::new(),
-                raw_file_info_bin: Vec::new().into(),
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
-        }
+        })
     }
 
-    pub(super) async fn handle_read_version(
-        &self,
+    pub(super) fn handle_read_version<'a>(
+        &'a self,
         request: Request<ReadVersionRequest>,
-    ) -> Result<Response<ReadVersionResponse>, Status> {
-        let metrics = global_internode_metrics();
-        let read_version_attribution_enabled = rustfs_io_metrics::get_stage_metrics_enabled();
-        #[cfg(feature = "e2e-test-hooks")]
-        let request_id = super::e2e_rpc_delay::request_id(&request);
-        let request = request.into_inner();
-        if read_version_attribution_enabled {
-            metrics.record_incoming_request_for_operation_and_backend(
-                INTERNODE_OPERATION_GRPC_READ_VERSION,
-                INTERNODE_TRANSPORT_BACKEND_GRPC,
-            );
-            metrics.record_recv_bytes_for_operation_and_backend(
-                INTERNODE_OPERATION_GRPC_READ_VERSION,
-                INTERNODE_TRANSPORT_BACKEND_GRPC,
-                request
-                    .disk
-                    .len()
-                    .saturating_add(request.volume.len())
-                    .saturating_add(request.path.len())
-                    .saturating_add(request.version_id.len())
-                    .saturating_add(request.opts.len())
-                    .saturating_add(request.opts_bin.len()),
-            );
-        }
-        if let Some(disk) = self.find_disk(&request.disk).await? {
-            let request_had_msgpack_payload = !request.opts_bin.is_empty();
-            let decode_started = internode_stage_timer(read_version_attribution_enabled);
-            let opts = match decode_msgpack_or_json::<ReadOptions>(&request.opts_bin, &request.opts, "ReadOptions") {
-                Ok(options) => {
-                    record_read_version_stage(INTERNODE_STAGE_READ_VERSION_REQUEST_DECODE, decode_started);
-                    options
-                }
-                Err(err) => {
-                    record_read_version_stage(INTERNODE_STAGE_READ_VERSION_REQUEST_DECODE, decode_started);
-                    if read_version_attribution_enabled {
-                        metrics.record_error_for_operation_and_backend(
-                            INTERNODE_OPERATION_GRPC_READ_VERSION,
-                            INTERNODE_TRANSPORT_BACKEND_GRPC,
-                        );
-                    }
-                    return Ok(Response::new(ReadVersionResponse {
-                        success: false,
-                        file_info: String::new(),
-                        file_info_bin: Vec::new().into(),
-                        error: Some(DiskError::other(format!("decode ReadOptions failed: {err}")).into()),
-                    }));
-                }
-            };
+    ) -> BoxFuture<'a, Result<Response<ReadVersionResponse>, Status>> {
+        Box::pin(async move {
+            let metrics = global_internode_metrics();
+            let read_version_attribution_enabled = rustfs_io_metrics::get_stage_metrics_enabled();
             #[cfg(feature = "e2e-test-hooks")]
-            super::e2e_rpc_delay::disk(
-                super::e2e_rpc_delay::Method::ReadVersion,
-                &request.volume,
-                &request.path,
-                request_id.as_deref(),
-            )
-            .await;
-            let disk_read_started = internode_stage_timer(read_version_attribution_enabled);
-            match disk
-                .read_version("", &request.volume, &request.path, &request.version_id, &opts)
-                .await
-            {
-                Ok(file_info) => {
-                    record_read_version_stage(INTERNODE_STAGE_READ_VERSION_DISK_READ, disk_read_started);
-                    let json_encode_started = internode_stage_timer(read_version_attribution_enabled);
-                    let file_info_json = compat_response_json(&file_info, request_had_msgpack_payload);
-                    record_read_version_stage(INTERNODE_STAGE_READ_VERSION_RESPONSE_JSON_ENCODE, json_encode_started);
-                    let msgpack_encode_started = internode_stage_timer(read_version_attribution_enabled);
-                    let file_info_bin = encode_file_info_msgpack(&file_info);
-                    record_read_version_stage(INTERNODE_STAGE_READ_VERSION_RESPONSE_MSGPACK_ENCODE, msgpack_encode_started);
-                    match (file_info_json, file_info_bin) {
-                        (Ok(file_info), Ok(file_info_bin)) => {
-                            if read_version_attribution_enabled {
-                                metrics.record_sent_bytes_for_operation_and_backend(
-                                    INTERNODE_OPERATION_GRPC_READ_VERSION,
-                                    INTERNODE_TRANSPORT_BACKEND_GRPC,
-                                    file_info.len().saturating_add(file_info_bin.len()),
-                                );
-                            }
-                            Ok(Response::new(ReadVersionResponse {
-                                success: true,
-                                file_info,
-                                file_info_bin: file_info_bin.into(),
-                                error: None,
-                            }))
-                        }
-                        (Err(err), _) => {
-                            if read_version_attribution_enabled {
-                                metrics.record_error_for_operation_and_backend(
-                                    INTERNODE_OPERATION_GRPC_READ_VERSION,
-                                    INTERNODE_TRANSPORT_BACKEND_GRPC,
-                                );
-                            }
-                            Ok(Response::new(ReadVersionResponse {
-                                success: false,
-                                file_info: String::new(),
-                                file_info_bin: Vec::new().into(),
-                                error: Some(DiskError::other(format!("encode data failed: {err}")).into()),
-                            }))
-                        }
-                        (_, Err(err)) => {
-                            if read_version_attribution_enabled {
-                                metrics.record_error_for_operation_and_backend(
-                                    INTERNODE_OPERATION_GRPC_READ_VERSION,
-                                    INTERNODE_TRANSPORT_BACKEND_GRPC,
-                                );
-                            }
-                            Ok(Response::new(ReadVersionResponse {
-                                success: false,
-                                file_info: String::new(),
-                                file_info_bin: Vec::new().into(),
-                                error: Some(DiskError::other(format!("encode data failed: {err}")).into()),
-                            }))
-                        }
-                    }
-                }
-                Err(err) => {
-                    record_read_version_stage(INTERNODE_STAGE_READ_VERSION_DISK_READ, disk_read_started);
-                    if read_version_attribution_enabled {
-                        metrics.record_error_for_operation_and_backend(
-                            INTERNODE_OPERATION_GRPC_READ_VERSION,
-                            INTERNODE_TRANSPORT_BACKEND_GRPC,
-                        );
-                    }
-                    Ok(Response::new(ReadVersionResponse {
-                        success: false,
-                        file_info: String::new(),
-                        file_info_bin: Vec::new().into(),
-                        error: Some(err.into()),
-                    }))
-                }
-            }
-        } else {
+            let request_id = super::e2e_rpc_delay::request_id(&request);
+            let request = request.into_inner();
             if read_version_attribution_enabled {
-                metrics.record_error_for_operation_and_backend(
+                metrics.record_incoming_request_for_operation_and_backend(
                     INTERNODE_OPERATION_GRPC_READ_VERSION,
                     INTERNODE_TRANSPORT_BACKEND_GRPC,
                 );
+                metrics.record_recv_bytes_for_operation_and_backend(
+                    INTERNODE_OPERATION_GRPC_READ_VERSION,
+                    INTERNODE_TRANSPORT_BACKEND_GRPC,
+                    request
+                        .disk
+                        .len()
+                        .saturating_add(request.volume.len())
+                        .saturating_add(request.path.len())
+                        .saturating_add(request.version_id.len())
+                        .saturating_add(request.opts.len())
+                        .saturating_add(request.opts_bin.len()),
+                );
             }
-            Ok(Response::new(ReadVersionResponse {
-                success: false,
-                file_info: String::new(),
-                file_info_bin: Vec::new().into(),
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
-        }
-    }
-
-    pub(super) async fn handle_write_metadata(
-        &self,
-        request: Request<WriteMetadataRequest>,
-    ) -> Result<Response<WriteMetadataResponse>, Status> {
-        verify_disk_mutation_digest(
-            &request,
-            rustfs_protos::canonical_write_metadata_request_body(request.get_ref()),
-            "write_metadata",
-        )?;
-        #[cfg(feature = "e2e-test-hooks")]
-        let request_id = super::e2e_rpc_delay::request_id(&request);
-        let request = request.into_inner();
-        if !request.bucket_incarnation_id.is_empty() {
-            let expected = Uuid::from_slice(&request.bucket_incarnation_id)
-                .ok()
-                .filter(|id| !id.is_nil())
-                .ok_or_else(|| Status::invalid_argument("bucket incarnation must be a non-nil UUID"))?;
-            let LocalMutationTarget::Ready(store) = self.local_mutation_target() else {
-                return Err(Status::failed_precondition("bucket heal requires a ready storage instance"));
-            };
-            let value = decode_msgpack_or_json::<FileInfo>(&request.file_info_bin, &request.file_info, "FileInfo")
-                .map_err(|error| Status::invalid_argument(error.to_string()))?;
-            #[cfg(feature = "e2e-test-hooks")]
-            super::e2e_rpc_delay::disk(
-                super::e2e_rpc_delay::Method::WriteMetadata,
-                &request.volume,
-                &request.path,
-                request_id.as_deref(),
-            )
-            .await;
-            let result = store
-                .write_local_metadata_at_incarnation(&request.disk, (&request.volume, &request.path), value, expected)
+            if let Some(disk) = self.find_disk(&request.disk).await? {
+                let request_had_msgpack_payload = !request.opts_bin.is_empty();
+                let decode_started = internode_stage_timer(read_version_attribution_enabled);
+                let opts = match decode_msgpack_or_json::<ReadOptions>(&request.opts_bin, &request.opts, "ReadOptions") {
+                    Ok(options) => {
+                        record_read_version_stage(INTERNODE_STAGE_READ_VERSION_REQUEST_DECODE, decode_started);
+                        options
+                    }
+                    Err(err) => {
+                        record_read_version_stage(INTERNODE_STAGE_READ_VERSION_REQUEST_DECODE, decode_started);
+                        if read_version_attribution_enabled {
+                            metrics.record_error_for_operation_and_backend(
+                                INTERNODE_OPERATION_GRPC_READ_VERSION,
+                                INTERNODE_TRANSPORT_BACKEND_GRPC,
+                            );
+                        }
+                        return Ok(Response::new(ReadVersionResponse {
+                            success: false,
+                            file_info: String::new(),
+                            file_info_bin: Vec::new().into(),
+                            error: Some(DiskError::other(format!("decode ReadOptions failed: {err}")).into()),
+                        }));
+                    }
+                };
+                #[cfg(feature = "e2e-test-hooks")]
+                super::e2e_rpc_delay::disk(
+                    super::e2e_rpc_delay::Method::ReadVersion,
+                    &request.volume,
+                    &request.path,
+                    request_id.as_deref(),
+                )
                 .await;
-            return Ok(Response::new(WriteMetadataResponse {
-                success: result.is_ok(),
-                error: result.err().map(Into::into),
-            }));
-        }
-        if let Some(disk) = self.find_disk(&request.disk).await? {
-            let file_info = match decode_msgpack_or_json::<FileInfo>(&request.file_info_bin, &request.file_info, "FileInfo") {
-                Ok(file_info) => file_info,
-                Err(err) => {
-                    return Ok(Response::new(WriteMetadataResponse {
-                        success: false,
-                        error: Some(DiskError::other(format!("decode FileInfo failed: {err}")).into()),
-                    }));
+                let disk_read_started = internode_stage_timer(read_version_attribution_enabled);
+                match disk
+                    .read_version("", &request.volume, &request.path, &request.version_id, &opts)
+                    .await
+                {
+                    Ok(file_info) => {
+                        record_read_version_stage(INTERNODE_STAGE_READ_VERSION_DISK_READ, disk_read_started);
+                        let json_encode_started = internode_stage_timer(read_version_attribution_enabled);
+                        let file_info_json = compat_response_json(&file_info, request_had_msgpack_payload);
+                        record_read_version_stage(INTERNODE_STAGE_READ_VERSION_RESPONSE_JSON_ENCODE, json_encode_started);
+                        let msgpack_encode_started = internode_stage_timer(read_version_attribution_enabled);
+                        let file_info_bin = encode_file_info_msgpack(&file_info);
+                        record_read_version_stage(INTERNODE_STAGE_READ_VERSION_RESPONSE_MSGPACK_ENCODE, msgpack_encode_started);
+                        match (file_info_json, file_info_bin) {
+                            (Ok(file_info), Ok(file_info_bin)) => {
+                                if read_version_attribution_enabled {
+                                    metrics.record_sent_bytes_for_operation_and_backend(
+                                        INTERNODE_OPERATION_GRPC_READ_VERSION,
+                                        INTERNODE_TRANSPORT_BACKEND_GRPC,
+                                        file_info.len().saturating_add(file_info_bin.len()),
+                                    );
+                                }
+                                Ok(Response::new(ReadVersionResponse {
+                                    success: true,
+                                    file_info,
+                                    file_info_bin: file_info_bin.into(),
+                                    error: None,
+                                }))
+                            }
+                            (Err(err), _) => {
+                                if read_version_attribution_enabled {
+                                    metrics.record_error_for_operation_and_backend(
+                                        INTERNODE_OPERATION_GRPC_READ_VERSION,
+                                        INTERNODE_TRANSPORT_BACKEND_GRPC,
+                                    );
+                                }
+                                Ok(Response::new(ReadVersionResponse {
+                                    success: false,
+                                    file_info: String::new(),
+                                    file_info_bin: Vec::new().into(),
+                                    error: Some(DiskError::other(format!("encode data failed: {err}")).into()),
+                                }))
+                            }
+                            (_, Err(err)) => {
+                                if read_version_attribution_enabled {
+                                    metrics.record_error_for_operation_and_backend(
+                                        INTERNODE_OPERATION_GRPC_READ_VERSION,
+                                        INTERNODE_TRANSPORT_BACKEND_GRPC,
+                                    );
+                                }
+                                Ok(Response::new(ReadVersionResponse {
+                                    success: false,
+                                    file_info: String::new(),
+                                    file_info_bin: Vec::new().into(),
+                                    error: Some(DiskError::other(format!("encode data failed: {err}")).into()),
+                                }))
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        record_read_version_stage(INTERNODE_STAGE_READ_VERSION_DISK_READ, disk_read_started);
+                        if read_version_attribution_enabled {
+                            metrics.record_error_for_operation_and_backend(
+                                INTERNODE_OPERATION_GRPC_READ_VERSION,
+                                INTERNODE_TRANSPORT_BACKEND_GRPC,
+                            );
+                        }
+                        Ok(Response::new(ReadVersionResponse {
+                            success: false,
+                            file_info: String::new(),
+                            file_info_bin: Vec::new().into(),
+                            error: Some(err.into()),
+                        }))
+                    }
                 }
-            };
+            } else {
+                if read_version_attribution_enabled {
+                    metrics.record_error_for_operation_and_backend(
+                        INTERNODE_OPERATION_GRPC_READ_VERSION,
+                        INTERNODE_TRANSPORT_BACKEND_GRPC,
+                    );
+                }
+                Ok(Response::new(ReadVersionResponse {
+                    success: false,
+                    file_info: String::new(),
+                    file_info_bin: Vec::new().into(),
+                    error: Some(DiskError::other("cannot find disk".to_string()).into()),
+                }))
+            }
+        })
+    }
+
+    pub(super) fn handle_write_metadata<'a>(
+        &'a self,
+        request: Request<WriteMetadataRequest>,
+    ) -> BoxFuture<'a, Result<Response<WriteMetadataResponse>, Status>> {
+        Box::pin(async move {
+            verify_disk_mutation_digest(
+                &request,
+                rustfs_protos::canonical_write_metadata_request_body(request.get_ref()),
+                "write_metadata",
+            )?;
             #[cfg(feature = "e2e-test-hooks")]
-            super::e2e_rpc_delay::disk(
-                super::e2e_rpc_delay::Method::WriteMetadata,
-                &request.volume,
-                &request.path,
-                request_id.as_deref(),
-            )
-            .await;
-            match disk.write_metadata("", &request.volume, &request.path, file_info).await {
-                Ok(_) => Ok(Response::new(WriteMetadataResponse {
-                    success: true,
-                    error: None,
-                })),
-                Err(err) => Ok(Response::new(WriteMetadataResponse {
-                    success: false,
-                    error: Some(err.into()),
-                })),
+            let request_id = super::e2e_rpc_delay::request_id(&request);
+            let request = request.into_inner();
+            if !request.bucket_incarnation_id.is_empty() {
+                let expected = Uuid::from_slice(&request.bucket_incarnation_id)
+                    .ok()
+                    .filter(|id| !id.is_nil())
+                    .ok_or_else(|| Status::invalid_argument("bucket incarnation must be a non-nil UUID"))?;
+                let LocalMutationTarget::Ready(store) = self.local_mutation_target() else {
+                    return Err(Status::failed_precondition("bucket heal requires a ready storage instance"));
+                };
+                let value = decode_msgpack_or_json::<FileInfo>(&request.file_info_bin, &request.file_info, "FileInfo")
+                    .map_err(|error| Status::invalid_argument(error.to_string()))?;
+                #[cfg(feature = "e2e-test-hooks")]
+                super::e2e_rpc_delay::disk(
+                    super::e2e_rpc_delay::Method::WriteMetadata,
+                    &request.volume,
+                    &request.path,
+                    request_id.as_deref(),
+                )
+                .await;
+                let result = store
+                    .write_local_metadata_at_incarnation(&request.disk, (&request.volume, &request.path), value, expected)
+                    .await;
+                return Ok(Response::new(WriteMetadataResponse {
+                    success: result.is_ok(),
+                    error: result.err().map(Into::into),
+                }));
             }
-        } else {
-            Ok(Response::new(WriteMetadataResponse {
-                success: false,
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
-        }
+            if let Some(disk) = self.find_disk(&request.disk).await? {
+                let file_info = match decode_msgpack_or_json::<FileInfo>(&request.file_info_bin, &request.file_info, "FileInfo") {
+                    Ok(file_info) => file_info,
+                    Err(err) => {
+                        return Ok(Response::new(WriteMetadataResponse {
+                            success: false,
+                            error: Some(DiskError::other(format!("decode FileInfo failed: {err}")).into()),
+                        }));
+                    }
+                };
+                #[cfg(feature = "e2e-test-hooks")]
+                super::e2e_rpc_delay::disk(
+                    super::e2e_rpc_delay::Method::WriteMetadata,
+                    &request.volume,
+                    &request.path,
+                    request_id.as_deref(),
+                )
+                .await;
+                match disk.write_metadata("", &request.volume, &request.path, file_info).await {
+                    Ok(_) => Ok(Response::new(WriteMetadataResponse {
+                        success: true,
+                        error: None,
+                    })),
+                    Err(err) => Ok(Response::new(WriteMetadataResponse {
+                        success: false,
+                        error: Some(err.into()),
+                    })),
+                }
+            } else {
+                Ok(Response::new(WriteMetadataResponse {
+                    success: false,
+                    error: Some(DiskError::other("cannot find disk".to_string()).into()),
+                }))
+            }
+        })
     }
 
-    pub(super) async fn handle_update_metadata(
-        &self,
+    pub(super) fn handle_update_metadata<'a>(
+        &'a self,
         request: Request<UpdateMetadataRequest>,
-    ) -> Result<Response<UpdateMetadataResponse>, Status> {
-        verify_disk_mutation_digest(
-            &request,
-            rustfs_protos::canonical_update_metadata_request_body(request.get_ref()),
-            "update_metadata",
-        )?;
-        let request = request.into_inner();
-        if let Some(disk) = self.find_disk(&request.disk).await? {
-            let file_info = match decode_msgpack_or_json::<FileInfo>(&request.file_info_bin, &request.file_info, "FileInfo") {
-                Ok(file_info) => file_info,
-                Err(err) => {
-                    return Ok(Response::new(UpdateMetadataResponse {
-                        success: false,
-                        error: Some(DiskError::other(format!("decode FileInfo failed: {err}")).into()),
-                    }));
-                }
-            };
-            let opts = match decode_msgpack_or_json::<UpdateMetadataOpts>(&request.opts_bin, &request.opts, "UpdateMetadataOpts")
-            {
-                Ok(opts) => opts,
-                Err(err) => {
-                    return Ok(Response::new(UpdateMetadataResponse {
-                        success: false,
-                        error: Some(DiskError::other(format!("decode UpdateMetadataOpts failed: {err}")).into()),
-                    }));
-                }
-            };
+    ) -> BoxFuture<'a, Result<Response<UpdateMetadataResponse>, Status>> {
+        Box::pin(async move {
+            verify_disk_mutation_digest(
+                &request,
+                rustfs_protos::canonical_update_metadata_request_body(request.get_ref()),
+                "update_metadata",
+            )?;
+            let request = request.into_inner();
+            if let Some(disk) = self.find_disk(&request.disk).await? {
+                let file_info = match decode_msgpack_or_json::<FileInfo>(&request.file_info_bin, &request.file_info, "FileInfo") {
+                    Ok(file_info) => file_info,
+                    Err(err) => {
+                        return Ok(Response::new(UpdateMetadataResponse {
+                            success: false,
+                            error: Some(DiskError::other(format!("decode FileInfo failed: {err}")).into()),
+                        }));
+                    }
+                };
+                let opts =
+                    match decode_msgpack_or_json::<UpdateMetadataOpts>(&request.opts_bin, &request.opts, "UpdateMetadataOpts") {
+                        Ok(opts) => opts,
+                        Err(err) => {
+                            return Ok(Response::new(UpdateMetadataResponse {
+                                success: false,
+                                error: Some(DiskError::other(format!("decode UpdateMetadataOpts failed: {err}")).into()),
+                            }));
+                        }
+                    };
 
-            match disk.update_metadata(&request.volume, &request.path, file_info, &opts).await {
-                Ok(_) => Ok(Response::new(UpdateMetadataResponse {
-                    success: true,
-                    error: None,
-                })),
-                Err(err) => Ok(Response::new(UpdateMetadataResponse {
+                match disk.update_metadata(&request.volume, &request.path, file_info, &opts).await {
+                    Ok(_) => Ok(Response::new(UpdateMetadataResponse {
+                        success: true,
+                        error: None,
+                    })),
+                    Err(err) => Ok(Response::new(UpdateMetadataResponse {
+                        success: false,
+                        error: Some(err.into()),
+                    })),
+                }
+            } else {
+                Ok(Response::new(UpdateMetadataResponse {
                     success: false,
-                    error: Some(err.into()),
-                })),
+                    error: Some(DiskError::other("cannot find disk".to_string()).into()),
+                }))
             }
-        } else {
-            Ok(Response::new(UpdateMetadataResponse {
-                success: false,
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
-        }
+        })
     }
 
-    pub(super) async fn handle_recover_multipart_source(
-        &self,
+    pub(super) fn handle_recover_multipart_source<'a>(
+        &'a self,
         request: Request<RecoverMultipartSourceRequest>,
-    ) -> Result<Response<RecoverMultipartSourceResponse>, Status> {
-        if request.get_ref().operation.len() > MultipartSourceOperation::max_wire_payload_bytes() {
-            return Err(Status::resource_exhausted("multipart source recovery operation exceeds limit"));
-        }
-        let body = rustfs_protos::canonical_recover_multipart_source_request_body(request.get_ref())
-            .map_err(|_| Status::invalid_argument("invalid multipart source recovery body length"))?;
-        verify_tonic_canonical_body_digest(&request, &body)
-            .map_err(|_| Status::permission_denied("multipart source recovery requires body-bound v2 authentication"))?;
-        #[cfg(feature = "e2e-test-hooks")]
-        let request_id = super::e2e_rpc_delay::request_id(&request);
-        let request = request.into_inner();
-        if request.protocol_version == u32::from(MULTIPART_SOURCE_ABORT_V2_PROTOCOL_VERSION) {
-            let operation: MultipartSourceV2Operation =
-                rustfs_protos::decode_multipart_source_recovery_payload(&request.operation)
-                    .map_err(|_| Status::invalid_argument("invalid multipart source v2 recovery operation"))?;
-            let source = MultipartSourceV2Request::new(request.path, operation);
+    ) -> BoxFuture<'a, Result<Response<RecoverMultipartSourceResponse>, Status>> {
+        Box::pin(async move {
+            if request.get_ref().operation.len() > MultipartSourceOperation::max_wire_payload_bytes() {
+                return Err(Status::resource_exhausted("multipart source recovery operation exceeds limit"));
+            }
+            let body = rustfs_protos::canonical_recover_multipart_source_request_body(request.get_ref())
+                .map_err(|_| Status::invalid_argument("invalid multipart source recovery body length"))?;
+            verify_tonic_canonical_body_digest(&request, &body)
+                .map_err(|_| Status::permission_denied("multipart source recovery requires body-bound v2 authentication"))?;
+            #[cfg(feature = "e2e-test-hooks")]
+            let request_id = super::e2e_rpc_delay::request_id(&request);
+            let request = request.into_inner();
+            if request.protocol_version == u32::from(MULTIPART_SOURCE_ABORT_V2_PROTOCOL_VERSION) {
+                let operation: MultipartSourceV2Operation =
+                    rustfs_protos::decode_multipart_source_recovery_payload(&request.operation)
+                        .map_err(|_| Status::invalid_argument("invalid multipart source v2 recovery operation"))?;
+                let source = MultipartSourceV2Request::new(request.path, operation);
+                source
+                    .validate_wire()
+                    .map_err(|_| Status::invalid_argument("invalid multipart source v2 recovery scope"))?;
+                let target = self.local_mutation_target();
+                #[cfg(feature = "e2e-test-hooks")]
+                super::e2e_rpc_delay::disk(
+                    super::e2e_rpc_delay::Method::RecoverMultipartSource,
+                    RUSTFS_META_MULTIPART_BUCKET,
+                    &source.path,
+                    request_id.as_deref(),
+                )
+                .await;
+                #[cfg(feature = "e2e-test-hooks")]
+                if matches!(&source.operation, MultipartSourceV2Operation::DeleteAborted { .. }) {
+                    super::e2e_rpc_delay::disk(
+                        super::e2e_rpc_delay::Method::DeleteAbortedMultipartSource,
+                        RUSTFS_META_MULTIPART_BUCKET,
+                        &source.path,
+                        request_id.as_deref(),
+                    )
+                    .await;
+                }
+                let result = target.recover_local_multipart_source_v2(&request.disk, source).await;
+                let result = result.and_then(|mut result| {
+                    result.prepare_wire()?;
+                    Ok(result)
+                });
+                return match result {
+                    Ok(result) => {
+                        let result = rmp_serde::to_vec_named(&result)
+                            .map_err(|_| Status::internal("cannot encode multipart source v2 recovery response"))?;
+                        if result.len() > MultipartSourceV2Operation::max_wire_payload_bytes() {
+                            return Err(Status::resource_exhausted("multipart source v2 recovery response exceeds limit"));
+                        }
+                        Ok(Response::new(RecoverMultipartSourceResponse {
+                            success: true,
+                            protocol_version: u32::from(MULTIPART_SOURCE_ABORT_V2_PROTOCOL_VERSION),
+                            result: result.into(),
+                            error: None,
+                        }))
+                    }
+                    Err(error) => Ok(Response::new(RecoverMultipartSourceResponse {
+                        success: false,
+                        protocol_version: u32::from(MULTIPART_SOURCE_ABORT_V2_PROTOCOL_VERSION),
+                        result: Bytes::new(),
+                        error: Some(error.into()),
+                    })),
+                };
+            }
+            if request.protocol_version != u32::from(MULTIPART_SOURCE_PROTOCOL_VERSION) {
+                return Err(Status::unimplemented("incompatible multipart source recovery protocol"));
+            }
+            let operation: MultipartSourceOperation = rustfs_protos::decode_multipart_source_recovery_payload(&request.operation)
+                .map_err(|_| Status::invalid_argument("invalid multipart source recovery operation"))?;
+            let source = MultipartSourceRequest {
+                protocol_version: MULTIPART_SOURCE_PROTOCOL_VERSION,
+                path: request.path,
+                operation,
+            };
             source
                 .validate_wire()
-                .map_err(|_| Status::invalid_argument("invalid multipart source v2 recovery scope"))?;
+                .map_err(|_| Status::invalid_argument("invalid multipart source recovery scope"))?;
             let target = self.local_mutation_target();
             #[cfg(feature = "e2e-test-hooks")]
             super::e2e_rpc_delay::disk(
@@ -1599,7 +1712,9 @@ impl NodeService {
             )
             .await;
             #[cfg(feature = "e2e-test-hooks")]
-            if matches!(&source.operation, MultipartSourceV2Operation::DeleteAborted { .. }) {
+            if matches!(&source.operation, MultipartSourceOperation::DeleteAborted { .. }) {
+                // This phase follows the all-participant source close. Delaying
+                // Inspect or PrepareAbort instead would test a different contract.
                 super::e2e_rpc_delay::disk(
                     super::e2e_rpc_delay::Method::DeleteAbortedMultipartSource,
                     RUSTFS_META_MULTIPART_BUCKET,
@@ -1608,341 +1723,327 @@ impl NodeService {
                 )
                 .await;
             }
-            let result = target.recover_local_multipart_source_v2(&request.disk, source).await;
+            let result = target.recover_local_multipart_source(&request.disk, source).await;
             let result = result.and_then(|mut result| {
                 result.prepare_wire()?;
                 Ok(result)
             });
-            return match result {
+            match result {
                 Ok(result) => {
                     let result = rmp_serde::to_vec_named(&result)
-                        .map_err(|_| Status::internal("cannot encode multipart source v2 recovery response"))?;
-                    if result.len() > MultipartSourceV2Operation::max_wire_payload_bytes() {
-                        return Err(Status::resource_exhausted("multipart source v2 recovery response exceeds limit"));
+                        .map_err(|_| Status::internal("cannot encode multipart source recovery response"))?;
+                    if result.len() > MultipartSourceOperation::max_wire_payload_bytes() {
+                        return Err(Status::resource_exhausted("multipart source recovery response exceeds limit"));
                     }
                     Ok(Response::new(RecoverMultipartSourceResponse {
                         success: true,
-                        protocol_version: u32::from(MULTIPART_SOURCE_ABORT_V2_PROTOCOL_VERSION),
+                        protocol_version: u32::from(MULTIPART_SOURCE_PROTOCOL_VERSION),
                         result: result.into(),
                         error: None,
                     }))
                 }
                 Err(error) => Ok(Response::new(RecoverMultipartSourceResponse {
                     success: false,
-                    protocol_version: u32::from(MULTIPART_SOURCE_ABORT_V2_PROTOCOL_VERSION),
+                    protocol_version: u32::from(MULTIPART_SOURCE_PROTOCOL_VERSION),
                     result: Bytes::new(),
                     error: Some(error.into()),
                 })),
-            };
-        }
-        if request.protocol_version != u32::from(MULTIPART_SOURCE_PROTOCOL_VERSION) {
-            return Err(Status::unimplemented("incompatible multipart source recovery protocol"));
-        }
-        let operation: MultipartSourceOperation = rustfs_protos::decode_multipart_source_recovery_payload(&request.operation)
-            .map_err(|_| Status::invalid_argument("invalid multipart source recovery operation"))?;
-        let source = MultipartSourceRequest {
-            protocol_version: MULTIPART_SOURCE_PROTOCOL_VERSION,
-            path: request.path,
-            operation,
-        };
-        source
-            .validate_wire()
-            .map_err(|_| Status::invalid_argument("invalid multipart source recovery scope"))?;
-        let target = self.local_mutation_target();
-        #[cfg(feature = "e2e-test-hooks")]
-        super::e2e_rpc_delay::disk(
-            super::e2e_rpc_delay::Method::RecoverMultipartSource,
-            RUSTFS_META_MULTIPART_BUCKET,
-            &source.path,
-            request_id.as_deref(),
-        )
-        .await;
-        #[cfg(feature = "e2e-test-hooks")]
-        if matches!(&source.operation, MultipartSourceOperation::DeleteAborted { .. }) {
-            // This phase follows the all-participant source close. Delaying
-            // Inspect or PrepareAbort instead would test a different contract.
-            super::e2e_rpc_delay::disk(
-                super::e2e_rpc_delay::Method::DeleteAbortedMultipartSource,
-                RUSTFS_META_MULTIPART_BUCKET,
-                &source.path,
-                request_id.as_deref(),
-            )
-            .await;
-        }
-        let result = target.recover_local_multipart_source(&request.disk, source).await;
-        let result = result.and_then(|mut result| {
-            result.prepare_wire()?;
-            Ok(result)
-        });
-        match result {
-            Ok(result) => {
-                let result = rmp_serde::to_vec_named(&result)
-                    .map_err(|_| Status::internal("cannot encode multipart source recovery response"))?;
-                if result.len() > MultipartSourceOperation::max_wire_payload_bytes() {
-                    return Err(Status::resource_exhausted("multipart source recovery response exceeds limit"));
-                }
-                Ok(Response::new(RecoverMultipartSourceResponse {
-                    success: true,
-                    protocol_version: u32::from(MULTIPART_SOURCE_PROTOCOL_VERSION),
-                    result: result.into(),
-                    error: None,
-                }))
             }
-            Err(error) => Ok(Response::new(RecoverMultipartSourceResponse {
-                success: false,
-                protocol_version: u32::from(MULTIPART_SOURCE_PROTOCOL_VERSION),
-                result: Bytes::new(),
-                error: Some(error.into()),
-            })),
-        }
+        })
     }
 
-    pub(super) async fn handle_pool_meta_native_recovery(
-        &self,
+    pub(super) fn handle_pool_meta_native_recovery<'a>(
+        &'a self,
         request: Request<PoolMetaNativeRecoveryRequest>,
-    ) -> Result<Response<PoolMetaNativeRecoveryResponse>, Status> {
-        let body = rustfs_protos::canonical_pool_meta_native_recovery_request_body(request.get_ref())
-            .map_err(|_| Status::invalid_argument("invalid pool metadata recovery body length"))?;
-        verify_tonic_canonical_body_digest(&request, &body)
-            .map_err(|_| Status::permission_denied("pool metadata recovery requires body-bound v2 authentication"))?;
-        let request = request.into_inner();
-        let operation: NativeRecoveryRequest = rustfs_protos::decode_pool_meta_native_recovery_payload(&request.payload)
-            .map_err(|_| Status::invalid_argument("invalid native pool metadata recovery payload"))?;
-        let result = match self.find_disk(&request.disk).await? {
-            Some(disk) => {
-                crate::storage::storage_api::ecstore_disk::DiskAPI::pool_meta_native_recovery(disk.as_ref(), operation).await
-            }
-            None => Err(DiskError::DiskNotFound),
-        };
-        match result {
-            Ok(response) => {
-                let payload = rmp_serde::to_vec_named(&response)
-                    .map_err(|_| Status::internal("cannot encode native pool metadata recovery response"))?;
-                if payload.len() > rustfs_protos::POOL_META_NATIVE_RECOVERY_MAX_PAYLOAD_BYTES {
-                    return Err(Status::resource_exhausted("native pool metadata recovery response exceeds limit"));
+    ) -> BoxFuture<'a, Result<Response<PoolMetaNativeRecoveryResponse>, Status>> {
+        Box::pin(async move {
+            let body = rustfs_protos::canonical_pool_meta_native_recovery_request_body(request.get_ref())
+                .map_err(|_| Status::invalid_argument("invalid pool metadata recovery body length"))?;
+            verify_tonic_canonical_body_digest(&request, &body)
+                .map_err(|_| Status::permission_denied("pool metadata recovery requires body-bound v2 authentication"))?;
+            let request = request.into_inner();
+            let operation: NativeRecoveryRequest = rustfs_protos::decode_pool_meta_native_recovery_payload(&request.payload)
+                .map_err(|_| Status::invalid_argument("invalid native pool metadata recovery payload"))?;
+            let result = match self.find_disk(&request.disk).await? {
+                Some(disk) => {
+                    crate::storage::storage_api::ecstore_disk::DiskAPI::pool_meta_native_recovery(disk.as_ref(), operation).await
                 }
-                Ok(Response::new(PoolMetaNativeRecoveryResponse {
-                    success: true,
-                    error: None,
-                    payload: payload.into(),
-                }))
-            }
-            Err(error) => Ok(Response::new(PoolMetaNativeRecoveryResponse {
-                success: false,
-                error: Some(error.into()),
-                payload: Bytes::new(),
-            })),
-        }
-    }
-
-    pub(super) async fn handle_read_metadata(
-        &self,
-        request: Request<ReadMetadataRequest>,
-    ) -> Result<Response<ReadMetadataResponse>, Status> {
-        let request = request.into_inner();
-        if let Some(disk) = self.find_disk(&request.disk).await? {
-            match disk.read_metadata(&request.volume, &request.path).await {
-                Ok(data) => Ok(Response::new(ReadMetadataResponse {
-                    success: true,
-                    data,
-                    error: None,
-                })),
-                Err(err) => Ok(Response::new(ReadMetadataResponse {
-                    success: false,
-                    data: Bytes::new(),
-                    error: Some(err.into()),
-                })),
-            }
-        } else {
-            Ok(Response::new(ReadMetadataResponse {
-                success: false,
-                data: Bytes::new(),
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
-        }
-    }
-
-    pub(super) async fn handle_delete_paths(
-        &self,
-        request: Request<DeletePathsRequest>,
-    ) -> Result<Response<DeletePathsResponse>, Status> {
-        verify_disk_mutation_digest(
-            &request,
-            rustfs_protos::canonical_delete_paths_request_body(request.get_ref()),
-            "delete_paths",
-        )?;
-        let request = request.into_inner();
-        if let Some(disk) = self.find_disk(&request.disk).await? {
-            match disk.delete_paths(&request.volume, &request.paths).await {
-                Ok(_) => Ok(Response::new(DeletePathsResponse {
-                    success: true,
-                    error: None,
-                })),
-                Err(err) => Ok(Response::new(DeletePathsResponse {
-                    success: false,
-                    error: Some(err.into()),
-                })),
-            }
-        } else {
-            Ok(Response::new(DeletePathsResponse {
-                success: false,
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
-        }
-    }
-
-    pub(super) async fn handle_stat_volume(
-        &self,
-        request: Request<StatVolumeRequest>,
-    ) -> Result<Response<StatVolumeResponse>, Status> {
-        let request = request.into_inner();
-        if let Some(disk) = self.find_disk(&request.disk).await? {
-            match disk.stat_volume(&request.volume).await {
-                Ok(volume_info) => match serde_json::to_string(&volume_info) {
-                    Ok(volume_info) => Ok(Response::new(StatVolumeResponse {
+                None => Err(DiskError::DiskNotFound),
+            };
+            match result {
+                Ok(response) => {
+                    let payload = rmp_serde::to_vec_named(&response)
+                        .map_err(|_| Status::internal("cannot encode native pool metadata recovery response"))?;
+                    if payload.len() > rustfs_protos::POOL_META_NATIVE_RECOVERY_MAX_PAYLOAD_BYTES {
+                        return Err(Status::resource_exhausted("native pool metadata recovery response exceeds limit"));
+                    }
+                    Ok(Response::new(PoolMetaNativeRecoveryResponse {
                         success: true,
-                        volume_info,
+                        error: None,
+                        payload: payload.into(),
+                    }))
+                }
+                Err(error) => Ok(Response::new(PoolMetaNativeRecoveryResponse {
+                    success: false,
+                    error: Some(error.into()),
+                    payload: Bytes::new(),
+                })),
+            }
+        })
+    }
+
+    pub(super) fn handle_read_metadata<'a>(
+        &'a self,
+        request: Request<ReadMetadataRequest>,
+    ) -> BoxFuture<'a, Result<Response<ReadMetadataResponse>, Status>> {
+        Box::pin(async move {
+            let request = request.into_inner();
+            if let Some(disk) = self.find_disk(&request.disk).await? {
+                match disk.read_metadata(&request.volume, &request.path).await {
+                    Ok(data) => Ok(Response::new(ReadMetadataResponse {
+                        success: true,
+                        data,
                         error: None,
                     })),
+                    Err(err) => Ok(Response::new(ReadMetadataResponse {
+                        success: false,
+                        data: Bytes::new(),
+                        error: Some(err.into()),
+                    })),
+                }
+            } else {
+                Ok(Response::new(ReadMetadataResponse {
+                    success: false,
+                    data: Bytes::new(),
+                    error: Some(DiskError::other("cannot find disk".to_string()).into()),
+                }))
+            }
+        })
+    }
+
+    pub(super) fn handle_delete_paths<'a>(
+        &'a self,
+        request: Request<DeletePathsRequest>,
+    ) -> BoxFuture<'a, Result<Response<DeletePathsResponse>, Status>> {
+        Box::pin(async move {
+            verify_disk_mutation_digest(
+                &request,
+                rustfs_protos::canonical_delete_paths_request_body(request.get_ref()),
+                "delete_paths",
+            )?;
+            let request = request.into_inner();
+            if let Some(disk) = self.find_disk(&request.disk).await? {
+                match disk.delete_paths(&request.volume, &request.paths).await {
+                    Ok(_) => Ok(Response::new(DeletePathsResponse {
+                        success: true,
+                        error: None,
+                    })),
+                    Err(err) => Ok(Response::new(DeletePathsResponse {
+                        success: false,
+                        error: Some(err.into()),
+                    })),
+                }
+            } else {
+                Ok(Response::new(DeletePathsResponse {
+                    success: false,
+                    error: Some(DiskError::other("cannot find disk".to_string()).into()),
+                }))
+            }
+        })
+    }
+
+    pub(super) fn handle_stat_volume<'a>(
+        &'a self,
+        request: Request<StatVolumeRequest>,
+    ) -> BoxFuture<'a, Result<Response<StatVolumeResponse>, Status>> {
+        Box::pin(async move {
+            let request = request.into_inner();
+            if let Some(disk) = self.find_disk(&request.disk).await? {
+                match disk.stat_volume(&request.volume).await {
+                    Ok(volume_info) => match serde_json::to_string(&volume_info) {
+                        Ok(volume_info) => Ok(Response::new(StatVolumeResponse {
+                            success: true,
+                            volume_info,
+                            error: None,
+                        })),
+                        Err(err) => Ok(Response::new(StatVolumeResponse {
+                            success: false,
+                            volume_info: String::new(),
+                            error: Some(DiskError::other(format!("encode data failed: {err}")).into()),
+                        })),
+                    },
                     Err(err) => Ok(Response::new(StatVolumeResponse {
                         success: false,
                         volume_info: String::new(),
-                        error: Some(DiskError::other(format!("encode data failed: {err}")).into()),
+                        error: Some(err.into()),
                     })),
-                },
-                Err(err) => Ok(Response::new(StatVolumeResponse {
+                }
+            } else {
+                Ok(Response::new(StatVolumeResponse {
                     success: false,
                     volume_info: String::new(),
-                    error: Some(err.into()),
-                })),
+                    error: Some(DiskError::other("cannot find disk".to_string()).into()),
+                }))
             }
-        } else {
-            Ok(Response::new(StatVolumeResponse {
-                success: false,
-                volume_info: String::new(),
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
-        }
+        })
     }
 
-    pub(super) async fn handle_list_volumes(
-        &self,
+    pub(super) fn handle_list_volumes<'a>(
+        &'a self,
         request: Request<ListVolumesRequest>,
-    ) -> Result<Response<ListVolumesResponse>, Status> {
-        let request = request.into_inner();
-        if let Some(disk) = self.find_disk(&request.disk).await? {
-            match disk.list_volumes().await {
-                Ok(volume_infos) => {
-                    let volume_infos = volume_infos
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, volume_info)| {
-                            serde_json::to_string(&volume_info)
-                                .map_err(|err| DiskError::other(format!("encode list volumes entry {index} failed: {err}")))
-                        })
-                        .collect::<std::result::Result<Vec<_>, DiskError>>();
-                    match volume_infos {
-                        Ok(volume_infos) => Ok(Response::new(ListVolumesResponse {
-                            success: true,
-                            volume_infos,
-                            error: None,
-                        })),
-                        Err(err) => Ok(Response::new(ListVolumesResponse {
-                            success: false,
-                            volume_infos: Vec::new(),
-                            error: Some(err.into()),
-                        })),
+    ) -> BoxFuture<'a, Result<Response<ListVolumesResponse>, Status>> {
+        Box::pin(async move {
+            let request = request.into_inner();
+            if let Some(disk) = self.find_disk(&request.disk).await? {
+                match disk.list_volumes().await {
+                    Ok(volume_infos) => {
+                        let volume_infos = volume_infos
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, volume_info)| {
+                                serde_json::to_string(&volume_info)
+                                    .map_err(|err| DiskError::other(format!("encode list volumes entry {index} failed: {err}")))
+                            })
+                            .collect::<std::result::Result<Vec<_>, DiskError>>();
+                        match volume_infos {
+                            Ok(volume_infos) => Ok(Response::new(ListVolumesResponse {
+                                success: true,
+                                volume_infos,
+                                error: None,
+                            })),
+                            Err(err) => Ok(Response::new(ListVolumesResponse {
+                                success: false,
+                                volume_infos: Vec::new(),
+                                error: Some(err.into()),
+                            })),
+                        }
                     }
+                    Err(err) => Ok(Response::new(ListVolumesResponse {
+                        success: false,
+                        volume_infos: Vec::new(),
+                        error: Some(err.into()),
+                    })),
                 }
-                Err(err) => Ok(Response::new(ListVolumesResponse {
+            } else {
+                Ok(Response::new(ListVolumesResponse {
                     success: false,
                     volume_infos: Vec::new(),
-                    error: Some(err.into()),
-                })),
+                    error: Some(DiskError::other("cannot find disk".to_string()).into()),
+                }))
             }
-        } else {
-            Ok(Response::new(ListVolumesResponse {
-                success: false,
-                volume_infos: Vec::new(),
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
-        }
+        })
     }
 
-    pub(super) async fn handle_make_volume(
-        &self,
+    pub(super) fn handle_make_volume<'a>(
+        &'a self,
         request: Request<MakeVolumeRequest>,
-    ) -> Result<Response<MakeVolumeResponse>, Status> {
-        verify_disk_mutation_digest(
-            &request,
-            rustfs_protos::canonical_make_volume_request_body(request.get_ref()),
-            "make_volume",
-        )?;
-        let request = request.into_inner();
-        if let Some(disk) = self.find_disk(&request.disk).await? {
-            match disk.make_volume(&request.volume).await {
-                Ok(_) => Ok(Response::new(MakeVolumeResponse {
-                    success: true,
-                    error: None,
-                })),
-                Err(err) => Ok(Response::new(MakeVolumeResponse {
+    ) -> BoxFuture<'a, Result<Response<MakeVolumeResponse>, Status>> {
+        Box::pin(async move {
+            verify_disk_mutation_digest(
+                &request,
+                rustfs_protos::canonical_make_volume_request_body(request.get_ref()),
+                "make_volume",
+            )?;
+            let request = request.into_inner();
+            if let Some(disk) = self.find_disk(&request.disk).await? {
+                match disk.make_volume(&request.volume).await {
+                    Ok(_) => Ok(Response::new(MakeVolumeResponse {
+                        success: true,
+                        error: None,
+                    })),
+                    Err(err) => Ok(Response::new(MakeVolumeResponse {
+                        success: false,
+                        error: Some(err.into()),
+                    })),
+                }
+            } else {
+                Ok(Response::new(MakeVolumeResponse {
                     success: false,
-                    error: Some(err.into()),
-                })),
+                    error: Some(DiskError::other("cannot find disk".to_string()).into()),
+                }))
             }
-        } else {
-            Ok(Response::new(MakeVolumeResponse {
-                success: false,
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
-        }
+        })
     }
 
-    pub(super) async fn handle_make_volumes(
-        &self,
+    pub(super) fn handle_make_volumes<'a>(
+        &'a self,
         request: Request<MakeVolumesRequest>,
-    ) -> Result<Response<MakeVolumesResponse>, Status> {
-        verify_disk_mutation_digest(
-            &request,
-            rustfs_protos::canonical_make_volumes_request_body(request.get_ref()),
-            "make_volumes",
-        )?;
-        let request = request.into_inner();
-        if let Some(disk) = self.find_disk(&request.disk).await? {
-            match disk.make_volumes(request.volumes.iter().map(|s| &**s).collect()).await {
-                Ok(_) => Ok(Response::new(MakeVolumesResponse {
-                    success: true,
-                    error: None,
-                })),
-                Err(err) => Ok(Response::new(MakeVolumesResponse {
+    ) -> BoxFuture<'a, Result<Response<MakeVolumesResponse>, Status>> {
+        Box::pin(async move {
+            verify_disk_mutation_digest(
+                &request,
+                rustfs_protos::canonical_make_volumes_request_body(request.get_ref()),
+                "make_volumes",
+            )?;
+            let request = request.into_inner();
+            if let Some(disk) = self.find_disk(&request.disk).await? {
+                match disk.make_volumes(request.volumes.iter().map(|s| &**s).collect()).await {
+                    Ok(_) => Ok(Response::new(MakeVolumesResponse {
+                        success: true,
+                        error: None,
+                    })),
+                    Err(err) => Ok(Response::new(MakeVolumesResponse {
+                        success: false,
+                        error: Some(err.into()),
+                    })),
+                }
+            } else {
+                Ok(Response::new(MakeVolumesResponse {
                     success: false,
-                    error: Some(err.into()),
-                })),
+                    error: Some(DiskError::other("cannot find disk".to_string()).into()),
+                }))
             }
-        } else {
-            Ok(Response::new(MakeVolumesResponse {
-                success: false,
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
-        }
+        })
     }
 
-    pub(super) async fn handle_rename_data(
-        &self,
+    pub(super) fn handle_rename_data<'a>(
+        &'a self,
         request: Request<RenameDataRequest>,
         quota_fence: bool,
         pool_meta_cas: bool,
         multipart_rename: bool,
-    ) -> Result<Response<RenameDataResponse>, Status> {
-        let service_return_started = rustfs_io_metrics::put_stage_timer();
-        let service_entry_started = rustfs_io_metrics::put_stage_timer();
-        if !request.get_ref().scanner_publication_lease_token.is_empty() || !request.get_ref().bucket_incarnation_id.is_empty() {
-            let has_body_digest = request
-                .metadata()
-                .get("x-rustfs-content-sha256")
-                .and_then(|value| value.to_str().ok())
-                .is_some_and(|value| value != "UNSIGNED-PAYLOAD");
-            if !has_body_digest {
+    ) -> BoxFuture<'a, Result<Response<RenameDataResponse>, Status>> {
+        Box::pin(async move {
+            let service_return_started = rustfs_io_metrics::put_stage_timer();
+            let service_entry_started = rustfs_io_metrics::put_stage_timer();
+            if !request.get_ref().scanner_publication_lease_token.is_empty()
+                || !request.get_ref().bucket_incarnation_id.is_empty()
+            {
+                let has_body_digest = request
+                    .metadata()
+                    .get("x-rustfs-content-sha256")
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|value| value != "UNSIGNED-PAYLOAD");
+                if !has_body_digest {
+                    rustfs_io_metrics::record_put_object_stage_duration_from(
+                        rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_SERVICE_ENTRY,
+                        service_entry_started,
+                    );
+                    rustfs_io_metrics::record_put_object_stage_duration_from(
+                        rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_SERVICE_RESPONSE_RETURN,
+                        service_return_started,
+                    );
+                    return Err(Status::permission_denied("scanner publication lease rename requires a body-bound digest"));
+                }
+            }
+            let body = rustfs_protos::canonical_rename_data_request_body(request.get_ref());
+            let quota_fence = quota_fence
+                || (multipart_rename && request.metadata().contains_key(rustfs_protos::QUOTA_MUTATION_TOPOLOGY_HEADER));
+            let mut quota_topology = None;
+            let authenticated = if pool_meta_cas {
+                let body = body.map_err(|_| Status::invalid_argument("invalid pool metadata CAS body length"))?;
+                verify_tonic_canonical_body_digest(&request, &body)
+                    .map_err(|_| Status::permission_denied("pool metadata CAS requires body-bound v2 authentication"))
+            } else if quota_fence {
+                verify_quota_mutation_digest(&request, body).map(|topology| quota_topology = Some(topology))
+            } else if multipart_rename {
+                let body = body.map_err(|_| Status::invalid_argument("invalid multipart rename body length"))?;
+                verify_tonic_canonical_body_digest(&request, &body)
+                    .map_err(|_| Status::permission_denied("multipart rename requires body-bound v2 authentication"))
+            } else {
+                verify_disk_mutation_digest(&request, body, "rename_data")
+            };
+            if let Err(err) = authenticated {
                 rustfs_io_metrics::record_put_object_stage_duration_from(
                     rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_SERVICE_ENTRY,
                     service_entry_started,
@@ -1951,1293 +2052,1335 @@ impl NodeService {
                     rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_SERVICE_RESPONSE_RETURN,
                     service_return_started,
                 );
-                return Err(Status::permission_denied("scanner publication lease rename requires a body-bound digest"));
+                return Err(err);
             }
-        }
-        let body = rustfs_protos::canonical_rename_data_request_body(request.get_ref());
-        let quota_fence =
-            quota_fence || (multipart_rename && request.metadata().contains_key(rustfs_protos::QUOTA_MUTATION_TOPOLOGY_HEADER));
-        let mut quota_topology = None;
-        let authenticated = if pool_meta_cas {
-            let body = body.map_err(|_| Status::invalid_argument("invalid pool metadata CAS body length"))?;
-            verify_tonic_canonical_body_digest(&request, &body)
-                .map_err(|_| Status::permission_denied("pool metadata CAS requires body-bound v2 authentication"))
-        } else if quota_fence {
-            verify_quota_mutation_digest(&request, body).map(|topology| quota_topology = Some(topology))
-        } else if multipart_rename {
-            let body = body.map_err(|_| Status::invalid_argument("invalid multipart rename body length"))?;
-            verify_tonic_canonical_body_digest(&request, &body)
-                .map_err(|_| Status::permission_denied("multipart rename requires body-bound v2 authentication"))
-        } else {
-            verify_disk_mutation_digest(&request, body, "rename_data")
-        };
-        if let Err(err) = authenticated {
             rustfs_io_metrics::record_put_object_stage_duration_from(
                 rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_SERVICE_ENTRY,
                 service_entry_started,
             );
-            rustfs_io_metrics::record_put_object_stage_duration_from(
-                rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_SERVICE_RESPONSE_RETURN,
-                service_return_started,
-            );
-            return Err(err);
-        }
-        rustfs_io_metrics::record_put_object_stage_duration_from(
-            rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_SERVICE_ENTRY,
-            service_entry_started,
-        );
-        let before_handler_started = rustfs_io_metrics::put_stage_timer();
-        #[cfg(feature = "e2e-test-hooks")]
-        let request_id = super::e2e_rpc_delay::request_id(&request);
-        let request = request.into_inner();
-        if multipart_rename
-            && (request.src_volume != RUSTFS_META_MULTIPART_BUCKET
-                || request.dst_volume == RUSTFS_META_MULTIPART_BUCKET
-                || request.dst_volume == RUSTFS_META_TMP_BUCKET)
-        {
-            return Err(Status::invalid_argument("invalid multipart rename scope"));
-        }
-        let target = self.local_mutation_target();
-        let bucket_incarnation = if request.bucket_incarnation_id.is_empty() {
-            None
-        } else {
-            let expected = Uuid::from_slice(&request.bucket_incarnation_id)
-                .ok()
-                .filter(|id| !id.is_nil())
-                .ok_or_else(|| Status::invalid_argument("bucket incarnation must be a non-nil UUID"))?;
-            if !request.scanner_publication_lease_token.is_empty() {
-                rustfs_io_metrics::record_put_object_stage_duration_from(
-                    rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_SERVICE_BEFORE_HANDLER,
-                    before_handler_started,
-                );
-                rustfs_io_metrics::record_put_object_stage_duration_from(
-                    rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_SERVICE_RESPONSE_RETURN,
-                    service_return_started,
-                );
-                return Err(Status::invalid_argument(
-                    "heal incarnation and scanner publication lease cannot be combined",
-                ));
+            let before_handler_started = rustfs_io_metrics::put_stage_timer();
+            #[cfg(feature = "e2e-test-hooks")]
+            let request_id = super::e2e_rpc_delay::request_id(&request);
+            let request = request.into_inner();
+            if multipart_rename
+                && (request.src_volume != RUSTFS_META_MULTIPART_BUCKET
+                    || request.dst_volume == RUSTFS_META_MULTIPART_BUCKET
+                    || request.dst_volume == RUSTFS_META_TMP_BUCKET)
+            {
+                return Err(Status::invalid_argument("invalid multipart rename scope"));
             }
-            Some(expected)
-        };
-        #[cfg(feature = "e2e-test-hooks")]
-        super::rename_target_capture_test_hook::wait(&target, &request).await;
-        let file_info = if multipart_rename {
-            decode_multipart_rename_request_file_info(&request.file_info_bin)
-        } else {
-            decode_rename_data_request_file_info(&request.file_info_bin, &request.file_info)
-        };
-        let decoded_file_info = match file_info {
-            Ok(file_info) => file_info,
-            Err(err) => {
-                rustfs_io_metrics::record_put_object_stage_duration_from(
-                    rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_SERVICE_BEFORE_HANDLER,
-                    before_handler_started,
-                );
-                if multipart_rename {
-                    return Err(Status::invalid_argument("invalid multipart rename FileInfo"));
+            let target = self.local_mutation_target();
+            let bucket_incarnation = if request.bucket_incarnation_id.is_empty() {
+                None
+            } else {
+                let expected = Uuid::from_slice(&request.bucket_incarnation_id)
+                    .ok()
+                    .filter(|id| !id.is_nil())
+                    .ok_or_else(|| Status::invalid_argument("bucket incarnation must be a non-nil UUID"))?;
+                if !request.scanner_publication_lease_token.is_empty() {
+                    rustfs_io_metrics::record_put_object_stage_duration_from(
+                        rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_SERVICE_BEFORE_HANDLER,
+                        before_handler_started,
+                    );
+                    rustfs_io_metrics::record_put_object_stage_duration_from(
+                        rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_SERVICE_RESPONSE_RETURN,
+                        service_return_started,
+                    );
+                    return Err(Status::invalid_argument(
+                        "heal incarnation and scanner publication lease cannot be combined",
+                    ));
                 }
-                let response_build_started = rustfs_io_metrics::put_stage_timer();
-                let response = Response::new(RenameDataResponse {
-                    success: false,
-                    rename_data_resp: String::new(),
-                    rename_data_resp_bin: Vec::new().into(),
-                    error: Some(DiskError::other(format!("decode FileInfo failed: {err}")).into()),
-                });
-                rustfs_io_metrics::record_put_object_stage_duration_from(
-                    rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_SERVICE_RESPONSE_BUILD,
-                    response_build_started,
-                );
-                rustfs_io_metrics::record_put_object_stage_duration_from(
-                    rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_SERVICE_RESPONSE_RETURN,
-                    service_return_started,
-                );
-                return Ok(response);
-            }
-        };
-        if multipart_rename {
-            let condition = require_source_condition(&decoded_file_info.value)
-                .map_err(|_| Status::invalid_argument("multipart rename requires its captured source generation"))?;
-            if condition.lineage.path != request.src_path
-                || condition.lineage.bucket != request.dst_volume
-                || condition.lineage.object != request.dst_path
-            {
-                return Err(Status::invalid_argument("multipart rename source condition does not match its scope"));
-            }
-        }
-        let scanner_publication_lease_token = if request.scanner_publication_lease_token.is_empty() {
-            None
-        } else {
-            let token = Uuid::from_slice(&request.scanner_publication_lease_token)
-                .map_err(|_| Status::invalid_argument("scanner publication lease token must be a UUID"))?;
-            if token.is_nil() {
-                rustfs_io_metrics::record_put_object_stage_duration_from(
-                    rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_SERVICE_BEFORE_HANDLER,
-                    before_handler_started,
-                );
-                rustfs_io_metrics::record_put_object_stage_duration_from(
-                    rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_SERVICE_RESPONSE_RETURN,
-                    service_return_started,
-                );
-                return Err(Status::invalid_argument("scanner publication lease token must not be nil"));
-            }
-            Some(token)
-        };
-        if multipart_rename
-            && rustfs_utils::http::metadata_compat::contains_key_str(
-                &decoded_file_info.value.metadata,
-                QUOTA_MUTATION_FENCE_METADATA_SUFFIX,
-            ) != quota_fence
-        {
-            return Err(Status::invalid_argument(
-                "multipart quota rename requires its topology-bound method scope",
-            ));
-        }
-        if quota_fence {
-            let token = rustfs_utils::http::metadata_compat::get_consistent_str(
-                &decoded_file_info.value.metadata,
-                QUOTA_MUTATION_FENCE_METADATA_SUFFIX,
-            )
-            .and_then(|value| Uuid::parse_str(value).ok())
-            .filter(|token| !token.is_nil());
-            if token.is_none() {
-                return Err(Status::invalid_argument(
-                    "quota rename requires a consistent non-nil mutation fence token",
-                ));
-            }
-        }
-        if let Some(topology) = quota_topology {
-            self.quota_store_for_topology(&target, &topology)?;
-        }
-        let has_pool_meta_cas = rustfs_utils::http::metadata_compat::contains_key_str(
-            &decoded_file_info.value.metadata,
-            POOL_META_NATIVE_CAS_METADATA_SUFFIX,
-        );
-        if has_pool_meta_cas != pool_meta_cas {
-            return Err(Status::invalid_argument(
-                "protected pool metadata rename requires RenameDataWithPoolMetaCas",
-            ));
-        }
-        if pool_meta_cas
-            && (request.dst_volume != RUSTFS_META_BUCKET
-                || request.dst_path != "pool.bin"
-                || request.src_volume != ".rustfs.sys/tmp"
-                || !decoded_file_info.from_msgpack
-                || scanner_publication_lease_token.is_some()
-                || bucket_incarnation.is_some()
-                || quota_fence)
-        {
-            return Err(Status::invalid_argument("invalid native pool metadata CAS scope"));
-        }
-        let request_decoded_from_msgpack = decoded_file_info.from_msgpack;
-        #[cfg(feature = "e2e-test-hooks")]
-        let observation = startup_cas_rename_observation(&target, &request, &decoded_file_info.value);
-        rustfs_io_metrics::record_put_object_stage_duration_from(
-            rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_SERVICE_BEFORE_HANDLER,
-            before_handler_started,
-        );
-        #[cfg(feature = "e2e-test-hooks")]
-        super::e2e_rpc_delay::disk(
-            if multipart_rename {
-                super::e2e_rpc_delay::Method::RenameMultipartData
+                Some(expected)
+            };
+            #[cfg(feature = "e2e-test-hooks")]
+            super::rename_target_capture_test_hook::wait(&target, &request).await;
+            let file_info = if multipart_rename {
+                decode_multipart_rename_request_file_info(&request.file_info_bin)
             } else {
-                super::e2e_rpc_delay::Method::RenameData
-            },
-            &request.dst_volume,
-            &request.dst_path,
-            request_id.as_deref(),
-        )
-        .await;
-        let handler_await_started = rustfs_io_metrics::put_stage_timer();
-        let result = target
-            .rename_local_data(
-                &request.disk,
-                (&request.src_volume, &request.src_path),
-                &decoded_file_info.value,
-                (&request.dst_volume, &request.dst_path),
-                scanner_publication_lease_token,
-                bucket_incarnation,
-            )
-            .await;
-        rustfs_io_metrics::record_put_object_stage_duration_from(
-            rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_SERVICE_HANDLER_AWAIT,
-            handler_await_started,
-        );
-        let after_handler_started = rustfs_io_metrics::put_stage_timer();
-        let result = result.and_then(|mut result| {
-            if let Some(publication) = result.multipart_source.as_mut() {
-                publication.prepare_wire()?;
-            }
-            Ok(result)
-        });
-        #[cfg(feature = "e2e-test-hooks")]
-        if let Some(mut observation) = observation {
-            observation["ok"] = serde_json::json!(result.is_ok());
-            observation["error"] = serde_json::json!(result.as_ref().err().map(ToString::to_string));
-            let line = format!("RUSTFS_E2E_STARTUP_CAS {observation}\n");
-            let _ = std::io::Write::write_all(&mut std::io::stderr().lock(), line.as_bytes());
-        }
-        rustfs_io_metrics::record_put_object_stage_duration_from(
-            rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_SERVICE_AFTER_HANDLER,
-            after_handler_started,
-        );
-        let response_build_started = rustfs_io_metrics::put_stage_timer();
-        let response_encode_started = rustfs_io_metrics::put_stage_timer();
-        let response = match result {
-            Ok(rename_data_resp) => match encode_rename_data_response_payloads(&rename_data_resp, request_decoded_from_msgpack) {
-                Ok((rename_data_resp, rename_data_resp_bin)) => Response::new(RenameDataResponse {
-                    success: true,
-                    rename_data_resp,
-                    rename_data_resp_bin: rename_data_resp_bin.into(),
-                    error: None,
-                }),
-                Err(err) => Response::new(RenameDataResponse {
-                    success: false,
-                    rename_data_resp: String::new(),
-                    rename_data_resp_bin: Vec::new().into(),
-                    error: Some(err.into()),
-                }),
-            },
-            Err(err) => Response::new(RenameDataResponse {
-                success: false,
-                rename_data_resp: String::new(),
-                rename_data_resp_bin: Vec::new().into(),
-                error: Some(err.into()),
-            }),
-        };
-        rustfs_io_metrics::record_put_object_stage_duration_from(
-            rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_SERVICE_RESPONSE_ENCODE,
-            response_encode_started,
-        );
-        rustfs_io_metrics::record_put_object_stage_duration_from(
-            rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_SERVICE_RESPONSE_BUILD,
-            response_build_started,
-        );
-        rustfs_io_metrics::record_put_object_stage_duration_from(
-            rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_SERVICE_RESPONSE_RETURN,
-            service_return_started,
-        );
-        Ok(response)
-    }
-
-    pub(super) async fn handle_rename_data_batch(
-        &self,
-        request: Request<RenameDataBatchRequest>,
-    ) -> Result<Response<super::ResponseStream<RenameDataBatchResult>>, Status> {
-        const MAX_BATCH_ITEMS: usize = 16;
-
-        if request.get_ref().items.is_empty() || request.get_ref().items.len() > MAX_BATCH_ITEMS {
-            return Err(Status::invalid_argument("rename batch item count must be between 1 and 16"));
-        }
-        let canonical_body = rustfs_protos::canonical_rename_data_batch_request_body(request.get_ref())
-            .map_err(|_| Status::invalid_argument("rename batch body length cannot be represented"))?;
-        let has_body_digest = request
-            .metadata()
-            .get("x-rustfs-content-sha256")
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| !value.is_empty() && value != "UNSIGNED-PAYLOAD");
-        if !has_body_digest {
-            return Err(Status::permission_denied("rename batch requires a body-bound digest"));
-        }
-        crate::storage::storage_api::verify_tonic_canonical_body_digest(&request, &canonical_body)
-            .map_err(|_| Status::permission_denied("rename batch requires body-bound authentication"))?;
-        let request = request.into_inner();
-        if request.src_volume == RUSTFS_META_MULTIPART_BUCKET {
-            return Err(Status::invalid_argument("multipart source requires RenameMultipartData"));
-        }
-
-        let target = self.local_mutation_target();
-        if target.object_requires_incarnation(&request.dst_volume, &request.dst_path) {
-            return Err(Status::failed_precondition(
-                "incarnation-bound rename cannot use ordinary batch transport",
-            ));
-        }
-        let mut seen_indexes = 0_u16;
-        let mut prepared = Vec::with_capacity(request.items.len());
-        for item in request.items {
-            let item_index =
-                usize::try_from(item.item_index).map_err(|_| Status::invalid_argument("invalid rename batch item index"))?;
-            if item_index >= MAX_BATCH_ITEMS || seen_indexes & (1_u16 << item_index) != 0 {
-                return Err(Status::invalid_argument("rename batch item indexes must be unique and below 16"));
-            }
-            seen_indexes |= 1_u16 << item_index;
-            if item.disk.is_empty() || prepared.iter().any(|(_, disk, _)| disk == &item.disk) {
-                return Err(Status::invalid_argument("rename batch disk references must be non-empty and unique"));
-            }
-            let file_info = decode_batch_rename_file_info(&item.file_info_msgpack)
-                .map_err(|_| Status::invalid_argument("invalid rename batch FileInfo"))?;
-            if file_info.is_canonical_delete_marker() {
-                file_info
-                    .validate_for_metadata_read()
-                    .map_err(|_| Status::invalid_argument("invalid rename batch delete marker"))?;
-            } else {
-                file_info
-                    .validate_for_erasure_write()
-                    .map_err(|_| Status::invalid_argument("invalid rename batch FileInfo geometry"))?;
-            }
-            if rustfs_utils::http::metadata_compat::contains_key_str(&file_info.metadata, QUOTA_MUTATION_FENCE_METADATA_SUFFIX)
-                || rustfs_utils::http::metadata_compat::contains_key_str(
-                    &file_info.metadata,
-                    POOL_META_NATIVE_CAS_METADATA_SUFFIX,
-                )
-            {
-                return Err(Status::invalid_argument("protected rename cannot use ordinary batch transport"));
-            }
-            prepared.push((item.item_index, item.disk, file_info));
-        }
-        let src_volume = Arc::<str>::from(request.src_volume);
-        let src_path = Arc::<str>::from(request.src_path);
-        let dst_volume = Arc::<str>::from(request.dst_volume);
-        let dst_path = Arc::<str>::from(request.dst_path);
-        let (tx, rx) = tokio::sync::mpsc::channel(prepared.len());
-        let prepared_items = prepared.len();
-        let resource_context = crate::storage::storage_api::RemoteBackgroundIo::take_current();
-        tokio::spawn(crate::storage::storage_api::with_remote_background_io(resource_context, async move {
-            let dispatch_started_at = rustfs_io_metrics::put_stage_metrics_enabled().then(Instant::now);
-            let mut first_item_at = None;
-            let mut completed_items = 0usize;
-            let mut pending = FuturesUnordered::new();
-            for (item_index, disk, file_info) in prepared {
-                let target = target.clone();
-                let src_volume = Arc::clone(&src_volume);
-                let src_path = Arc::clone(&src_path);
-                let dst_volume = Arc::clone(&dst_volume);
-                let dst_path = Arc::clone(&dst_path);
-                pending.push(async move {
-                    let result = std::panic::AssertUnwindSafe(async {
-                        let result = target
-                            .rename_local_data(&disk, (&src_volume, &src_path), &file_info, (&dst_volume, &dst_path), None, None)
-                            .await;
-                        match result.and_then(|value| encode_msgpack_named(&value, "RenameDataResp")) {
-                            Ok(payload) => RenameDataBatchResult {
-                                item_index,
-                                success: true,
-                                error: None,
-                                rename_data_resp_msgpack: payload.into(),
-                            },
-                            Err(error) => RenameDataBatchResult {
-                                item_index,
-                                success: false,
-                                error: Some(error.into()),
-                                rename_data_resp_msgpack: Vec::new().into(),
-                            },
-                        }
-                    })
-                    .catch_unwind()
-                    .await;
-                    (item_index, result)
-                });
-            }
-            while let Some(outcome) = pending.next().await {
-                let (item_index, result) = outcome;
-                let response = match result {
-                    Ok(response) => response,
-                    Err(_) => RenameDataBatchResult {
-                        item_index,
-                        success: false,
-                        error: Some(DiskError::Unexpected.into()),
-                        rename_data_resp_msgpack: Vec::new().into(),
-                    },
-                };
-                if let Some(dispatch_started_at) = dispatch_started_at {
-                    let completed_at = Instant::now();
-                    completed_items += 1;
-                    match first_item_at {
-                        Some(first_item_at) if completed_items == prepared_items => {
-                            rustfs_io_metrics::record_ecstore_rename_batch_server_first_to_last(
-                                completed_at.saturating_duration_since(first_item_at),
-                            );
-                        }
-                        Some(_) => {}
-                        None => {
-                            rustfs_io_metrics::record_ecstore_rename_batch_server_dispatch_to_first(
-                                completed_at.saturating_duration_since(dispatch_started_at),
-                            );
-                            first_item_at = Some(completed_at);
-                            if completed_items == prepared_items {
-                                rustfs_io_metrics::record_ecstore_rename_batch_server_first_to_last(std::time::Duration::ZERO);
-                            }
-                        }
+                decode_rename_data_request_file_info(&request.file_info_bin, &request.file_info)
+            };
+            let decoded_file_info = match file_info {
+                Ok(file_info) => file_info,
+                Err(err) => {
+                    rustfs_io_metrics::record_put_object_stage_duration_from(
+                        rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_SERVICE_BEFORE_HANDLER,
+                        before_handler_started,
+                    );
+                    if multipart_rename {
+                        return Err(Status::invalid_argument("invalid multipart rename FileInfo"));
                     }
-                }
-                let _ = tx.send(Ok(response)).await;
-            }
-        }));
-        Ok(Response::new(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx))))
-    }
-
-    pub(super) async fn handle_list_dir(&self, request: Request<ListDirRequest>) -> Result<Response<ListDirResponse>, Status> {
-        let request = request.into_inner();
-        if let Some(disk) = self.find_disk(&request.disk).await? {
-            match disk.list_dir("", &request.volume, &request.dir_path, request.count).await {
-                Ok(volumes) => Ok(Response::new(ListDirResponse {
-                    success: true,
-                    volumes,
-                    error: None,
-                })),
-                Err(err) => Ok(Response::new(ListDirResponse {
-                    success: false,
-                    volumes: Vec::new(),
-                    error: Some(err.into()),
-                })),
-            }
-        } else {
-            Ok(Response::new(ListDirResponse {
-                success: false,
-                volumes: Vec::new(),
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
-        }
-    }
-
-    pub(super) async fn handle_write(&self, _request: Request<WriteRequest>) -> Result<Response<WriteResponse>, Status> {
-        unimplemented!("write");
-    }
-
-    pub(super) async fn handle_rename_file(
-        &self,
-        request: Request<RenameFileRequest>,
-    ) -> Result<Response<RenameFileResponse>, Status> {
-        verify_disk_mutation_digest(
-            &request,
-            rustfs_protos::canonical_rename_file_request_body(request.get_ref()),
-            "rename_file",
-        )?;
-        let request = request.into_inner();
-        if let Some(disk) = self.find_disk(&request.disk).await? {
-            let result = if request.durable {
-                disk.rename_file_durable(&request.src_volume, &request.src_path, &request.dst_volume, &request.dst_path)
-                    .await
-            } else {
-                disk.rename_file(&request.src_volume, &request.src_path, &request.dst_volume, &request.dst_path)
-                    .await
-            };
-            match result {
-                Ok(_) => Ok(Response::new(RenameFileResponse {
-                    success: true,
-                    durability_applied: request.durable,
-                    error: None,
-                })),
-                Err(err) => Ok(Response::new(RenameFileResponse {
-                    success: false,
-                    durability_applied: false,
-                    error: Some(err.into()),
-                })),
-            }
-        } else {
-            Ok(Response::new(RenameFileResponse {
-                success: false,
-                durability_applied: false,
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
-        }
-    }
-
-    pub(super) async fn handle_rename_part(
-        &self,
-        request: Request<RenamePartRequest>,
-    ) -> Result<Response<RenamePartResponse>, Status> {
-        verify_disk_mutation_digest(
-            &request,
-            rustfs_protos::canonical_rename_part_request_body(request.get_ref()),
-            "rename_part",
-        )?;
-        #[cfg(feature = "e2e-test-hooks")]
-        let request_id = super::e2e_rpc_delay::request_id(&request);
-        let request = request.into_inner();
-        if let Some(disk) = self.find_disk(&request.disk).await? {
-            #[cfg(feature = "e2e-test-hooks")]
-            super::e2e_rpc_delay::disk(
-                super::e2e_rpc_delay::Method::RenamePart,
-                &request.dst_volume,
-                &request.dst_path,
-                request_id.as_deref(),
-            )
-            .await;
-            match disk
-                .rename_part(
-                    &request.src_volume,
-                    &request.src_path,
-                    &request.dst_volume,
-                    &request.dst_path,
-                    request.meta,
-                )
-                .await
-            {
-                Ok(_) => Ok(Response::new(RenamePartResponse {
-                    success: true,
-                    error: None,
-                })),
-                Err(err) => Ok(Response::new(RenamePartResponse {
-                    success: false,
-                    error: Some(err.into()),
-                })),
-            }
-        } else {
-            Ok(Response::new(RenamePartResponse {
-                success: false,
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
-        }
-    }
-
-    pub(super) async fn handle_prepare_part_transaction(
-        &self,
-        request: Request<PreparePartTransactionRequest>,
-    ) -> Result<Response<PreparePartTransactionResponse>, Status> {
-        verify_disk_mutation_digest(
-            &request,
-            rustfs_protos::canonical_prepare_part_transaction_request_body(request.get_ref()),
-            "prepare_part_transaction",
-        )?;
-        let request = request.into_inner();
-        if let Some(disk) = self.find_disk(&request.disk).await? {
-            match disk
-                .prepare_part_transaction(
-                    &request.src_volume,
-                    &request.src_path,
-                    &request.dst_volume,
-                    &request.dst_path,
-                    request.meta,
-                )
-                .await
-            {
-                Ok(()) => Ok(Response::new(PreparePartTransactionResponse {
-                    success: true,
-                    error: None,
-                })),
-                Err(err) => Ok(Response::new(PreparePartTransactionResponse {
-                    success: false,
-                    error: Some(err.into()),
-                })),
-            }
-        } else {
-            Ok(Response::new(PreparePartTransactionResponse {
-                success: false,
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
-        }
-    }
-
-    pub(super) async fn handle_recover_delete_transaction(
-        &self,
-        request: Request<RecoverDeleteTransactionRequest>,
-    ) -> Result<Response<RecoverDeleteTransactionResponse>, Status> {
-        if request.get_ref().operation.len() > rustfs_protos::DELETE_RECOVERY_MAX_PAYLOAD_BYTES {
-            return Err(Status::resource_exhausted("delete recovery operation exceeds payload limit"));
-        }
-        let body = rustfs_protos::canonical_recover_delete_transaction_request_body(request.get_ref())
-            .map_err(|_| Status::invalid_argument("delete recovery request length cannot be represented"))?;
-        // This additive protocol has no digestless rolling-upgrade exception.
-        verify_tonic_canonical_body_digest(&request, &body)
-            .map_err(|_| Status::permission_denied("delete recovery requires body-bound v2 authentication"))?;
-        let request = request.into_inner();
-        let protocol_version = request.protocol_version;
-        if !matches!(
-            protocol_version,
-            DELETE_RECOVERY_PROTOCOL_VERSION | BOUNDED_DELETE_PREPARE_PROTOCOL_VERSION
-        ) {
-            return Err(Status::unimplemented("incompatible delete recovery protocol"));
-        }
-        let operation: DeleteRecoveryRpcOperation = rustfs_protos::decode_delete_recovery_payload(&request.operation)
-            .map_err(|_| Status::invalid_argument("invalid delete recovery operation"))?;
-        if protocol_version == BOUNDED_DELETE_PREPARE_PROTOCOL_VERSION
-            && !matches!(
-                operation,
-                DeleteRecoveryRpcOperation::ApplyVersion { .. } | DeleteRecoveryRpcOperation::ApplyVersions { .. }
-            )
-        {
-            return Err(Status::invalid_argument("bounded prepare protocol requires a delete prepare operation"));
-        }
-        if request.operation.len() > operation.max_wire_payload_bytes() {
-            return Err(Status::resource_exhausted("delete recovery operation exceeds payload limit"));
-        }
-        match &operation {
-            DeleteRecoveryRpcOperation::ApplyVersions { versions, .. }
-                if versions.len() > 1000
-                    || versions
-                        .iter()
-                        .try_fold(0_usize, |count, versions| count.checked_add(versions.versions.len()))
-                        .is_none_or(|count| count > 1000) =>
-            {
-                return Err(Status::invalid_argument("recoverable batch delete exceeds 1000 object/version requests"));
-            }
-            DeleteRecoveryRpcOperation::DiscoverBounded { max_entries, .. }
-                if *max_entries == 0 || *max_entries > DELETE_RECOVERY_MAX_DISCOVERY_ENTRIES =>
-            {
-                return Err(Status::invalid_argument("invalid bounded delete discovery entry limit"));
-            }
-            DeleteRecoveryRpcOperation::InspectBounded {
-                transaction,
-                max_entries,
-                ..
-            } if transaction.is_nil() || *max_entries == 0 || *max_entries > DELETE_RECOVERY_MAX_INSPECTION_ENTRIES => {
-                return Err(Status::invalid_argument("invalid bounded delete inspection"));
-            }
-            DeleteRecoveryRpcOperation::SettleBounded(request)
-                if request.transaction.is_nil()
-                    || request.max_entries == 0
-                    || request.max_entries > DELETE_RECOVERY_MAX_INSPECTION_ENTRIES =>
-            {
-                return Err(Status::invalid_argument("invalid bounded delete settlement"));
-            }
-            DeleteRecoveryRpcOperation::Discover { limit, .. } if *limit == 0 || *limit > 256 => {
-                return Err(Status::invalid_argument("delete recovery page limit must be between 1 and 256"));
-            }
-            DeleteRecoveryRpcOperation::Inspect { transaction, .. }
-            | DeleteRecoveryRpcOperation::Settle { transaction, .. }
-            | DeleteRecoveryRpcOperation::TryPublishPrepared { transaction, .. }
-            | DeleteRecoveryRpcOperation::TryFinishAndFinalizePrepared { transaction, .. }
-                if transaction.is_nil() =>
-            {
-                return Err(Status::invalid_argument("delete transaction must be a non-nil UUID"));
-            }
-            DeleteRecoveryRpcOperation::TryPublishPrepared { object, .. }
-            | DeleteRecoveryRpcOperation::TryFinishAndFinalizePrepared { object, .. }
-                if object.starts_with('/') =>
-            {
-                return Err(Status::invalid_argument("prepared delete recovery requires a relative object key"));
-            }
-            DeleteRecoveryRpcOperation::TryPublishPreparedBatch { items, max_entries }
-                if items.is_empty()
-                    || items.len() > 1000
-                    || max_entries.is_some_and(|limit| limit > DELETE_RECOVERY_MAX_INSPECTION_ENTRIES)
-                    || items
-                        .iter()
-                        .any(|item| item.transaction.is_nil() || item.object.starts_with('/')) =>
-            {
-                return Err(Status::invalid_argument("invalid batched prepared delete publication"));
-            }
-            DeleteRecoveryRpcOperation::TryFinishAndFinalizePreparedBatch { items, max_entries }
-                if items.is_empty()
-                    || items.len() > 1000
-                    || max_entries.is_some_and(|limit| limit > DELETE_RECOVERY_MAX_INSPECTION_ENTRIES)
-                    || items
-                        .iter()
-                        .any(|item| item.transaction.is_nil() || item.object.starts_with('/')) =>
-            {
-                return Err(Status::invalid_argument("invalid batched prepared delete finalization"));
-            }
-            DeleteRecoveryRpcOperation::ApplyVersion { opts, .. } | DeleteRecoveryRpcOperation::ApplyVersions { opts, .. }
-                if opts.old_data_dir.is_none_or(|transaction| transaction.is_nil())
-                    || opts.undo_delete
-                    || opts.undo_write
-                    || opts.recursive
-                    || opts.immediate
-                    || opts.orphan_data_dir
-                    || opts.expected_delete_marker.is_some()
-                    || opts
-                        .delete_recovery_bucket_incarnation
-                        .is_some_and(|incarnation| incarnation.is_nil()) =>
-            {
-                return Err(Status::invalid_argument(
-                    "recoverable delete requires a non-nil transaction and valid apply options",
-                ));
-            }
-            DeleteRecoveryRpcOperation::ApplyVersion { object, .. } if object.starts_with('/') => {
-                return Err(Status::invalid_argument("recoverable delete requires a relative object key"));
-            }
-            DeleteRecoveryRpcOperation::ApplyVersions { versions, .. }
-                if versions.iter().any(|version| version.name.starts_with('/')) =>
-            {
-                return Err(Status::invalid_argument("recoverable delete requires relative object keys"));
-            }
-            _ => {}
-        }
-        let result = if let Some(disk) = self.find_disk(&request.disk).await? {
-            match operation {
-                DeleteRecoveryRpcOperation::Exists { object } => disk
-                    .has_delete_transaction_evidence(&request.volume, &object)
-                    .await
-                    .map(|present| DeleteRecoveryRpcReply::Evidence { present }),
-                DeleteRecoveryRpcOperation::InspectOrphanDataDir { path } => disk
-                    .is_plain_orphan_data_dir(&request.volume, &path)
-                    .await
-                    .map(|plain| DeleteRecoveryRpcReply::OrphanDataDir { plain }),
-                DeleteRecoveryRpcOperation::ApplyVersion {
-                    object,
-                    file_info,
-                    force_del_marker,
-                    opts,
-                } => disk
-                    .delete_version_recoverable(&request.volume, &object, *file_info, force_del_marker, opts)
-                    .await
-                    .map(|()| DeleteRecoveryRpcReply::AppliedVersion),
-                DeleteRecoveryRpcOperation::ApplyVersions { versions, opts } => {
-                    let errors = disk.delete_versions_recoverable(&request.volume, versions, opts).await;
-                    Ok(DeleteRecoveryRpcReply::AppliedVersions(
-                        errors.into_iter().map(|error| error.map(|error| error.to_u32())).collect(),
-                    ))
-                }
-                DeleteRecoveryRpcOperation::DiscoverBounded { object, max_entries } => disk
-                    .discover_delete_transactions_bounded(&request.volume, &object, max_entries)
-                    .await
-                    .map(DeleteRecoveryRpcReply::DiscoveredBounded),
-                DeleteRecoveryRpcOperation::Discover { object, cursor, limit } => disk
-                    .discover_delete_transactions(&request.volume, object.as_deref(), cursor, limit)
-                    .await
-                    .map(DeleteRecoveryRpcReply::Discovered),
-                DeleteRecoveryRpcOperation::InspectBounded {
-                    object,
-                    transaction,
-                    max_entries,
-                } => disk
-                    .inspect_delete_transaction_bounded(&request.volume, &object, transaction, max_entries)
-                    .await
-                    .map(DeleteRecoveryRpcReply::InspectedBounded),
-                DeleteRecoveryRpcOperation::Inspect { object, transaction } => disk
-                    .inspect_delete_transaction(&request.volume, &object, transaction)
-                    .await
-                    .map(DeleteRecoveryRpcReply::Inspected),
-                DeleteRecoveryRpcOperation::SettleBounded(operation) => disk
-                    .settle_delete_transaction_bounded(&request.volume, operation)
-                    .await
-                    .map(DeleteRecoveryRpcReply::SettledBounded),
-                DeleteRecoveryRpcOperation::Settle {
-                    object,
-                    transaction,
-                    expected_fingerprint,
-                    action,
-                } => disk
-                    .settle_delete_transaction(&request.volume, &object, transaction, expected_fingerprint, action)
-                    .await
-                    .map(DeleteRecoveryRpcReply::Settled),
-                DeleteRecoveryRpcOperation::TryPublishPrepared { object, transaction } => disk
-                    .try_publish_prepared_delete_for_rpc(&request.volume, &object, transaction)
-                    .await
-                    .map(|opt| {
-                        DeleteRecoveryRpcReply::TryPublishedPrepared(
-                            opt.map(|(journal, sole, satisfied)| (Box::new(journal), sole, satisfied)),
-                        )
-                    }),
-                DeleteRecoveryRpcOperation::TryFinishAndFinalizePrepared {
-                    object,
-                    transaction,
-                    journal,
-                } => disk
-                    .try_finish_and_finalize_prepared_delete_for_rpc(&request.volume, &object, transaction, &journal)
-                    .await
-                    .map(DeleteRecoveryRpcReply::TryFinishedAndFinalizedPrepared),
-                DeleteRecoveryRpcOperation::TryPublishPreparedBatch { items, max_entries } => {
-                    disk.try_publish_prepared_delete_batch_for_rpc(&request.volume, items, max_entries)
-                        .await
-                }
-                DeleteRecoveryRpcOperation::TryFinishAndFinalizePreparedBatch { items, max_entries } => {
-                    disk.try_finish_and_finalize_prepared_delete_batch_for_rpc(&request.volume, items, max_entries)
-                        .await
-                }
-            }
-        } else {
-            Err(DiskError::DiskNotFound)
-        };
-        match result {
-            Ok(reply) => {
-                let result = encode_msgpack_named(&reply, "delete recovery reply")
-                    .map_err(|_| Status::internal("cannot encode delete recovery reply"))?;
-                if result.len() > rustfs_protos::DELETE_RECOVERY_MAX_PAYLOAD_BYTES {
-                    return Err(Status::resource_exhausted("delete recovery reply exceeds payload limit"));
-                }
-                Ok(Response::new(RecoverDeleteTransactionResponse {
-                    success: true,
-                    protocol_version,
-                    result: result.into(),
-                    error: None,
-                }))
-            }
-            Err(error) => Ok(Response::new(RecoverDeleteTransactionResponse {
-                success: false,
-                protocol_version,
-                result: Bytes::new(),
-                error: Some(error.into()),
-            })),
-        }
-    }
-
-    pub(super) async fn handle_settle_part_transaction(
-        &self,
-        request: Request<SettlePartTransactionRequest>,
-    ) -> Result<Response<SettlePartTransactionResponse>, Status> {
-        verify_disk_mutation_digest(
-            &request,
-            rustfs_protos::canonical_settle_part_transaction_request_body(request.get_ref()),
-            "settle_part_transaction",
-        )?;
-        let request = request.into_inner();
-        if let Some(disk) = self.find_disk(&request.disk).await? {
-            let action = if request.rollback {
-                PartTransactionAction::Rollback
-            } else {
-                PartTransactionAction::Commit
-            };
-            match disk.settle_part_transaction(&request.volume, &request.path, action).await {
-                Ok(()) => Ok(Response::new(SettlePartTransactionResponse {
-                    success: true,
-                    error: None,
-                })),
-                Err(err) => Ok(Response::new(SettlePartTransactionResponse {
-                    success: false,
-                    error: Some(err.into()),
-                })),
-            }
-        } else {
-            Ok(Response::new(SettlePartTransactionResponse {
-                success: false,
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
-        }
-    }
-
-    pub(super) async fn handle_check_parts(
-        &self,
-        request: Request<CheckPartsRequest>,
-    ) -> Result<Response<CheckPartsResponse>, Status> {
-        let request = request.into_inner();
-        if let Some(disk) = self.find_disk(&request.disk).await? {
-            let file_info = match serde_json::from_str::<FileInfo>(&request.file_info) {
-                Ok(file_info) => file_info,
-                Err(err) => {
-                    return Ok(Response::new(CheckPartsResponse {
+                    let response_build_started = rustfs_io_metrics::put_stage_timer();
+                    let response = Response::new(RenameDataResponse {
                         success: false,
-                        check_parts_resp: "".to_string(),
+                        rename_data_resp: String::new(),
+                        rename_data_resp_bin: Vec::new().into(),
                         error: Some(DiskError::other(format!("decode FileInfo failed: {err}")).into()),
-                    }));
+                    });
+                    rustfs_io_metrics::record_put_object_stage_duration_from(
+                        rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_SERVICE_RESPONSE_BUILD,
+                        response_build_started,
+                    );
+                    rustfs_io_metrics::record_put_object_stage_duration_from(
+                        rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_SERVICE_RESPONSE_RETURN,
+                        service_return_started,
+                    );
+                    return Ok(response);
                 }
             };
-            match disk.check_parts(&request.volume, &request.path, &file_info).await {
-                Ok(check_parts_resp) => {
-                    let check_parts_resp = match serde_json::to_string(&check_parts_resp) {
-                        Ok(check_parts_resp) => check_parts_resp,
-                        Err(err) => {
-                            return Ok(Response::new(CheckPartsResponse {
-                                success: false,
-                                check_parts_resp: String::new(),
-                                error: Some(DiskError::other(format!("encode data failed: {err}")).into()),
-                            }));
-                        }
-                    };
-                    Ok(Response::new(CheckPartsResponse {
-                        success: true,
-                        check_parts_resp,
-                        error: None,
-                    }))
+            if multipart_rename {
+                let condition = require_source_condition(&decoded_file_info.value)
+                    .map_err(|_| Status::invalid_argument("multipart rename requires its captured source generation"))?;
+                if condition.lineage.path != request.src_path
+                    || condition.lineage.bucket != request.dst_volume
+                    || condition.lineage.object != request.dst_path
+                {
+                    return Err(Status::invalid_argument("multipart rename source condition does not match its scope"));
                 }
-                Err(err) => Ok(Response::new(CheckPartsResponse {
-                    success: false,
-                    check_parts_resp: "".to_string(),
-                    error: Some(err.into()),
-                })),
             }
-        } else {
-            Ok(Response::new(CheckPartsResponse {
-                success: false,
-                check_parts_resp: "".to_string(),
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
-        }
-    }
-
-    pub(super) async fn handle_read_parts(
-        &self,
-        request: Request<ReadPartsRequest>,
-    ) -> Result<Response<ReadPartsResponse>, Status> {
-        let request = request.into_inner();
-        if let Some(disk) = self.find_disk(&request.disk).await? {
-            match disk.read_parts(&request.bucket, &request.paths).await {
-                Ok(data) => {
-                    let data = match rmp_serde::to_vec(&data) {
-                        Ok(data) => data,
-                        Err(err) => {
-                            return Ok(Response::new(ReadPartsResponse {
-                                success: false,
-                                object_part_infos: Bytes::new(),
-                                error: Some(DiskError::other(format!("encode data failed: {err}")).into()),
-                            }));
-                        }
-                    };
-                    Ok(Response::new(ReadPartsResponse {
-                        success: true,
-                        object_part_infos: Bytes::copy_from_slice(&data),
-                        error: None,
-                    }))
-                }
-
-                Err(err) => Ok(Response::new(ReadPartsResponse {
-                    success: false,
-                    object_part_infos: Bytes::new(),
-                    error: Some(err.into()),
-                })),
-            }
-        } else {
-            Ok(Response::new(ReadPartsResponse {
-                success: false,
-                object_part_infos: Bytes::new(),
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
-        }
-    }
-
-    pub(super) async fn handle_verify_file(
-        &self,
-        request: Request<VerifyFileRequest>,
-    ) -> Result<Response<VerifyFileResponse>, Status> {
-        let request = request.into_inner();
-        if let Some(disk) = self.find_disk(&request.disk).await? {
-            let file_info = match serde_json::from_str::<FileInfo>(&request.file_info) {
-                Ok(file_info) => file_info,
-                Err(err) => {
-                    return Ok(Response::new(VerifyFileResponse {
-                        success: false,
-                        check_parts_resp: "".to_string(),
-                        error: Some(DiskError::other(format!("decode FileInfo failed: {err}")).into()),
-                    }));
-                }
-            };
-            match disk.verify_file(&request.volume, &request.path, &file_info).await {
-                Ok(check_parts_resp) => {
-                    let check_parts_resp = match serde_json::to_string(&check_parts_resp) {
-                        Ok(check_parts_resp) => check_parts_resp,
-                        Err(err) => {
-                            return Ok(Response::new(VerifyFileResponse {
-                                success: false,
-                                check_parts_resp: String::new(),
-                                error: Some(DiskError::other(format!("encode data failed: {err}")).into()),
-                            }));
-                        }
-                    };
-                    Ok(Response::new(VerifyFileResponse {
-                        success: true,
-                        check_parts_resp,
-                        error: None,
-                    }))
-                }
-                Err(err) => Ok(Response::new(VerifyFileResponse {
-                    success: false,
-                    check_parts_resp: "".to_string(),
-                    error: Some(err.into()),
-                })),
-            }
-        } else {
-            Ok(Response::new(VerifyFileResponse {
-                success: false,
-                check_parts_resp: "".to_string(),
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
-        }
-    }
-
-    pub(super) async fn handle_delete(&self, request: Request<DeleteRequest>) -> Result<Response<DeleteResponse>, Status> {
-        if !request.get_ref().scanner_publication_lease_token.is_empty() {
-            let has_body_digest = request
-                .metadata()
-                .get("x-rustfs-content-sha256")
-                .and_then(|value| value.to_str().ok())
-                .is_some_and(|value| value != "UNSIGNED-PAYLOAD");
-            if !has_body_digest {
-                return Err(Status::permission_denied("scanner publication lease delete requires a body-bound digest"));
-            }
-        }
-        verify_disk_mutation_digest(&request, rustfs_protos::canonical_delete_request_body(request.get_ref()), "delete")?;
-        #[cfg(feature = "e2e-test-hooks")]
-        let request_id = super::e2e_rpc_delay::request_id(&request);
-        let request = request.into_inner();
-        if !request.bucket_incarnation_id.is_empty() {
-            if !request.scanner_publication_lease_token.is_empty() {
-                return Err(Status::invalid_argument("heal incarnation and scanner lease cannot be combined"));
-            }
-            let expected = Uuid::from_slice(&request.bucket_incarnation_id)
-                .ok()
-                .filter(|id| !id.is_nil())
-                .ok_or_else(|| Status::invalid_argument("bucket incarnation must be a non-nil UUID"))?;
-            let LocalMutationTarget::Ready(store) = self.local_mutation_target() else {
-                return Err(Status::failed_precondition("bucket heal requires a ready storage instance"));
-            };
-            let value = serde_json::from_str::<DeleteOptions>(&request.options)
-                .map_err(|error| Status::invalid_argument(error.to_string()))?;
-            #[cfg(feature = "e2e-test-hooks")]
-            super::e2e_rpc_delay::disk(
-                super::e2e_rpc_delay::Method::Delete,
-                &request.volume,
-                &request.path,
-                request_id.as_deref(),
-            )
-            .await;
-            let result = store
-                .delete_local_path_at_incarnation(&request.disk, (&request.volume, &request.path), value, expected)
-                .await;
-            return Ok(Response::new(DeleteResponse {
-                success: result.is_ok(),
-                error: result.err().map(Into::into),
-            }));
-        }
-        if let Some(disk) = self.find_disk(&request.disk).await? {
-            let options = match serde_json::from_str::<DeleteOptions>(&request.options) {
-                Ok(options) => options,
-                Err(err) => {
-                    return Ok(Response::new(DeleteResponse {
-                        success: false,
-                        error: Some(DiskError::other(format!("decode DeleteOptions failed: {err}")).into()),
-                    }));
-                }
-            };
             let scanner_publication_lease_token = if request.scanner_publication_lease_token.is_empty() {
                 None
             } else {
                 let token = Uuid::from_slice(&request.scanner_publication_lease_token)
                     .map_err(|_| Status::invalid_argument("scanner publication lease token must be a UUID"))?;
                 if token.is_nil() {
+                    rustfs_io_metrics::record_put_object_stage_duration_from(
+                        rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_SERVICE_BEFORE_HANDLER,
+                        before_handler_started,
+                    );
+                    rustfs_io_metrics::record_put_object_stage_duration_from(
+                        rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_SERVICE_RESPONSE_RETURN,
+                        service_return_started,
+                    );
                     return Err(Status::invalid_argument("scanner publication lease token must not be nil"));
                 }
                 Some(token)
             };
-            // The target-side guard spans the complete delete operation. A
-            // lease expiry or movement transition cannot occur between this
-            // validation and the disk delete linearization point.
-            let scanner_publication_lease_guard: Option<Arc<dyn Send + Sync>> =
-                if let Some(token) = scanner_publication_lease_token {
-                    let Some(store) = self.resolve_object_store() else {
-                        return Ok(Response::new(DeleteResponse {
-                            success: false,
-                            error: Some(DiskError::other("scanner publication lease owner is unavailable").into()),
-                        }));
-                    };
-                    match store.acquire_scanner_publication_lease_guard(token).await {
-                        Ok(guard) => Some(guard as Arc<dyn Send + Sync>),
-                        Err(err) => {
-                            return Ok(Response::new(DeleteResponse {
-                                success: false,
-                                error: Some(DiskError::other(err.to_string()).into()),
-                            }));
-                        }
-                    }
-                } else {
-                    None
-                };
+            if multipart_rename
+                && rustfs_utils::http::metadata_compat::contains_key_str(
+                    &decoded_file_info.value.metadata,
+                    QUOTA_MUTATION_FENCE_METADATA_SUFFIX,
+                ) != quota_fence
+            {
+                return Err(Status::invalid_argument(
+                    "multipart quota rename requires its topology-bound method scope",
+                ));
+            }
+            if quota_fence {
+                let token = rustfs_utils::http::metadata_compat::get_consistent_str(
+                    &decoded_file_info.value.metadata,
+                    QUOTA_MUTATION_FENCE_METADATA_SUFFIX,
+                )
+                .and_then(|value| Uuid::parse_str(value).ok())
+                .filter(|token| !token.is_nil());
+                if token.is_none() {
+                    return Err(Status::invalid_argument(
+                        "quota rename requires a consistent non-nil mutation fence token",
+                    ));
+                }
+            }
+            if let Some(topology) = quota_topology {
+                self.quota_store_for_topology(&target, &topology)?;
+            }
+            let has_pool_meta_cas = rustfs_utils::http::metadata_compat::contains_key_str(
+                &decoded_file_info.value.metadata,
+                POOL_META_NATIVE_CAS_METADATA_SUFFIX,
+            );
+            if has_pool_meta_cas != pool_meta_cas {
+                return Err(Status::invalid_argument(
+                    "protected pool metadata rename requires RenameDataWithPoolMetaCas",
+                ));
+            }
+            if pool_meta_cas
+                && (request.dst_volume != RUSTFS_META_BUCKET
+                    || request.dst_path != "pool.bin"
+                    || request.src_volume != ".rustfs.sys/tmp"
+                    || !decoded_file_info.from_msgpack
+                    || scanner_publication_lease_token.is_some()
+                    || bucket_incarnation.is_some()
+                    || quota_fence)
+            {
+                return Err(Status::invalid_argument("invalid native pool metadata CAS scope"));
+            }
+            let request_decoded_from_msgpack = decoded_file_info.from_msgpack;
+            #[cfg(feature = "e2e-test-hooks")]
+            let observation = startup_cas_rename_observation(&target, &request, &decoded_file_info.value);
+            rustfs_io_metrics::record_put_object_stage_duration_from(
+                rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_SERVICE_BEFORE_HANDLER,
+                before_handler_started,
+            );
             #[cfg(feature = "e2e-test-hooks")]
             super::e2e_rpc_delay::disk(
-                super::e2e_rpc_delay::Method::Delete,
-                &request.volume,
-                &request.path,
+                if multipart_rename {
+                    super::e2e_rpc_delay::Method::RenameMultipartData
+                } else {
+                    super::e2e_rpc_delay::Method::RenameData
+                },
+                &request.dst_volume,
+                &request.dst_path,
                 request_id.as_deref(),
             )
             .await;
-            match disk
-                .delete_with_scanner_publication_lease_and_guard(
-                    &request.volume,
-                    &request.path,
-                    options,
+            let handler_await_started = rustfs_io_metrics::put_stage_timer();
+            let result = target
+                .rename_local_data(
+                    &request.disk,
+                    (&request.src_volume, &request.src_path),
+                    &decoded_file_info.value,
+                    (&request.dst_volume, &request.dst_path),
                     scanner_publication_lease_token,
-                    scanner_publication_lease_guard,
+                    bucket_incarnation,
                 )
-                .await
-            {
-                Ok(_) => Ok(Response::new(DeleteResponse {
-                    success: true,
-                    error: None,
-                })),
-                Err(err) => Ok(Response::new(DeleteResponse {
-                    success: false,
-                    error: Some(err.into()),
-                })),
+                .await;
+            rustfs_io_metrics::record_put_object_stage_duration_from(
+                rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_SERVICE_HANDLER_AWAIT,
+                handler_await_started,
+            );
+            let after_handler_started = rustfs_io_metrics::put_stage_timer();
+            let result = result.and_then(|mut result| {
+                if let Some(publication) = result.multipart_source.as_mut() {
+                    publication.prepare_wire()?;
+                }
+                Ok(result)
+            });
+            #[cfg(feature = "e2e-test-hooks")]
+            if let Some(mut observation) = observation {
+                observation["ok"] = serde_json::json!(result.is_ok());
+                observation["error"] = serde_json::json!(result.as_ref().err().map(ToString::to_string));
+                let line = format!("RUSTFS_E2E_STARTUP_CAS {observation}\n");
+                let _ = std::io::Write::write_all(&mut std::io::stderr().lock(), line.as_bytes());
             }
-        } else {
-            Ok(Response::new(DeleteResponse {
-                success: false,
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
-        }
+            rustfs_io_metrics::record_put_object_stage_duration_from(
+                rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_SERVICE_AFTER_HANDLER,
+                after_handler_started,
+            );
+            let response_build_started = rustfs_io_metrics::put_stage_timer();
+            let response_encode_started = rustfs_io_metrics::put_stage_timer();
+            let response = match result {
+                Ok(rename_data_resp) => {
+                    match encode_rename_data_response_payloads(&rename_data_resp, request_decoded_from_msgpack) {
+                        Ok((rename_data_resp, rename_data_resp_bin)) => Response::new(RenameDataResponse {
+                            success: true,
+                            rename_data_resp,
+                            rename_data_resp_bin: rename_data_resp_bin.into(),
+                            error: None,
+                        }),
+                        Err(err) => Response::new(RenameDataResponse {
+                            success: false,
+                            rename_data_resp: String::new(),
+                            rename_data_resp_bin: Vec::new().into(),
+                            error: Some(err.into()),
+                        }),
+                    }
+                }
+                Err(err) => Response::new(RenameDataResponse {
+                    success: false,
+                    rename_data_resp: String::new(),
+                    rename_data_resp_bin: Vec::new().into(),
+                    error: Some(err.into()),
+                }),
+            };
+            rustfs_io_metrics::record_put_object_stage_duration_from(
+                rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_SERVICE_RESPONSE_ENCODE,
+                response_encode_started,
+            );
+            rustfs_io_metrics::record_put_object_stage_duration_from(
+                rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_SERVICE_RESPONSE_BUILD,
+                response_build_started,
+            );
+            rustfs_io_metrics::record_put_object_stage_duration_from(
+                rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_SERVICE_RESPONSE_RETURN,
+                service_return_started,
+            );
+            Ok(response)
+        })
     }
 
-    pub(super) async fn handle_write_all(&self, request: Request<WriteAllRequest>) -> Result<Response<WriteAllResponse>, Status> {
-        let _duration = InternodeRpcDurationGuard::handler(INTERNODE_OPERATION_GRPC_WRITE_ALL);
-        verify_disk_mutation_digest(&request, rustfs_protos::canonical_write_all_request_body(request.get_ref()), "write_all")?;
-        let request = request.into_inner();
-        let data_len = request.data.len();
-        let metrics = runtime_sources::current_internode_metrics();
-        metrics.record_incoming_request_for_operation_and_backend(
-            INTERNODE_OPERATION_GRPC_WRITE_ALL,
-            INTERNODE_TRANSPORT_BACKEND_GRPC,
-        );
-        metrics.record_recv_bytes_for_operation_and_backend(
-            INTERNODE_OPERATION_GRPC_WRITE_ALL,
-            INTERNODE_TRANSPORT_BACKEND_GRPC,
-            data_len,
-        );
-        if let Some(disk) = self.find_disk(&request.disk).await? {
-            match disk.write_all(&request.volume, &request.path, request.data).await {
-                Ok(_) => Ok(Response::new(WriteAllResponse {
+    pub(super) fn handle_rename_data_batch<'a>(
+        &'a self,
+        request: Request<RenameDataBatchRequest>,
+    ) -> BoxFuture<'a, Result<Response<super::ResponseStream<RenameDataBatchResult>>, Status>> {
+        Box::pin(async move {
+            const MAX_BATCH_ITEMS: usize = 16;
+
+            if request.get_ref().items.is_empty() || request.get_ref().items.len() > MAX_BATCH_ITEMS {
+                return Err(Status::invalid_argument("rename batch item count must be between 1 and 16"));
+            }
+            let canonical_body = rustfs_protos::canonical_rename_data_batch_request_body(request.get_ref())
+                .map_err(|_| Status::invalid_argument("rename batch body length cannot be represented"))?;
+            let has_body_digest = request
+                .metadata()
+                .get("x-rustfs-content-sha256")
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| !value.is_empty() && value != "UNSIGNED-PAYLOAD");
+            if !has_body_digest {
+                return Err(Status::permission_denied("rename batch requires a body-bound digest"));
+            }
+            crate::storage::storage_api::verify_tonic_canonical_body_digest(&request, &canonical_body)
+                .map_err(|_| Status::permission_denied("rename batch requires body-bound authentication"))?;
+            let request = request.into_inner();
+            if request.src_volume == RUSTFS_META_MULTIPART_BUCKET {
+                return Err(Status::invalid_argument("multipart source requires RenameMultipartData"));
+            }
+
+            let target = self.local_mutation_target();
+            if target.object_requires_incarnation(&request.dst_volume, &request.dst_path) {
+                return Err(Status::failed_precondition(
+                    "incarnation-bound rename cannot use ordinary batch transport",
+                ));
+            }
+            let mut seen_indexes = 0_u16;
+            let mut prepared = Vec::with_capacity(request.items.len());
+            for item in request.items {
+                let item_index =
+                    usize::try_from(item.item_index).map_err(|_| Status::invalid_argument("invalid rename batch item index"))?;
+                if item_index >= MAX_BATCH_ITEMS || seen_indexes & (1_u16 << item_index) != 0 {
+                    return Err(Status::invalid_argument("rename batch item indexes must be unique and below 16"));
+                }
+                seen_indexes |= 1_u16 << item_index;
+                if item.disk.is_empty() || prepared.iter().any(|(_, disk, _)| disk == &item.disk) {
+                    return Err(Status::invalid_argument("rename batch disk references must be non-empty and unique"));
+                }
+                let file_info = decode_batch_rename_file_info(&item.file_info_msgpack)
+                    .map_err(|_| Status::invalid_argument("invalid rename batch FileInfo"))?;
+                if file_info.is_canonical_delete_marker() {
+                    file_info
+                        .validate_for_metadata_read()
+                        .map_err(|_| Status::invalid_argument("invalid rename batch delete marker"))?;
+                } else {
+                    file_info
+                        .validate_for_erasure_write()
+                        .map_err(|_| Status::invalid_argument("invalid rename batch FileInfo geometry"))?;
+                }
+                if rustfs_utils::http::metadata_compat::contains_key_str(
+                    &file_info.metadata,
+                    QUOTA_MUTATION_FENCE_METADATA_SUFFIX,
+                ) || rustfs_utils::http::metadata_compat::contains_key_str(
+                    &file_info.metadata,
+                    POOL_META_NATIVE_CAS_METADATA_SUFFIX,
+                ) {
+                    return Err(Status::invalid_argument("protected rename cannot use ordinary batch transport"));
+                }
+                prepared.push((item.item_index, item.disk, file_info));
+            }
+            let src_volume = Arc::<str>::from(request.src_volume);
+            let src_path = Arc::<str>::from(request.src_path);
+            let dst_volume = Arc::<str>::from(request.dst_volume);
+            let dst_path = Arc::<str>::from(request.dst_path);
+            let (tx, rx) = tokio::sync::mpsc::channel(prepared.len());
+            let prepared_items = prepared.len();
+            let resource_context = crate::storage::storage_api::RemoteBackgroundIo::take_current();
+            tokio::spawn(crate::storage::storage_api::with_remote_background_io(resource_context, async move {
+                let dispatch_started_at = rustfs_io_metrics::put_stage_metrics_enabled().then(Instant::now);
+                let mut first_item_at = None;
+                let mut completed_items = 0usize;
+                let mut pending = FuturesUnordered::new();
+                for (item_index, disk, file_info) in prepared {
+                    let target = target.clone();
+                    let src_volume = Arc::clone(&src_volume);
+                    let src_path = Arc::clone(&src_path);
+                    let dst_volume = Arc::clone(&dst_volume);
+                    let dst_path = Arc::clone(&dst_path);
+                    pending.push(async move {
+                        let result = std::panic::AssertUnwindSafe(async {
+                            let result = target
+                                .rename_local_data(
+                                    &disk,
+                                    (&src_volume, &src_path),
+                                    &file_info,
+                                    (&dst_volume, &dst_path),
+                                    None,
+                                    None,
+                                )
+                                .await;
+                            match result.and_then(|value| encode_msgpack_named(&value, "RenameDataResp")) {
+                                Ok(payload) => RenameDataBatchResult {
+                                    item_index,
+                                    success: true,
+                                    error: None,
+                                    rename_data_resp_msgpack: payload.into(),
+                                },
+                                Err(error) => RenameDataBatchResult {
+                                    item_index,
+                                    success: false,
+                                    error: Some(error.into()),
+                                    rename_data_resp_msgpack: Vec::new().into(),
+                                },
+                            }
+                        })
+                        .catch_unwind()
+                        .await;
+                        (item_index, result)
+                    });
+                }
+                while let Some(outcome) = pending.next().await {
+                    let (item_index, result) = outcome;
+                    let response = match result {
+                        Ok(response) => response,
+                        Err(_) => RenameDataBatchResult {
+                            item_index,
+                            success: false,
+                            error: Some(DiskError::Unexpected.into()),
+                            rename_data_resp_msgpack: Vec::new().into(),
+                        },
+                    };
+                    if let Some(dispatch_started_at) = dispatch_started_at {
+                        let completed_at = Instant::now();
+                        completed_items += 1;
+                        match first_item_at {
+                            Some(first_item_at) if completed_items == prepared_items => {
+                                rustfs_io_metrics::record_ecstore_rename_batch_server_first_to_last(
+                                    completed_at.saturating_duration_since(first_item_at),
+                                );
+                            }
+                            Some(_) => {}
+                            None => {
+                                rustfs_io_metrics::record_ecstore_rename_batch_server_dispatch_to_first(
+                                    completed_at.saturating_duration_since(dispatch_started_at),
+                                );
+                                first_item_at = Some(completed_at);
+                                if completed_items == prepared_items {
+                                    rustfs_io_metrics::record_ecstore_rename_batch_server_first_to_last(
+                                        std::time::Duration::ZERO,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    let _ = tx.send(Ok(response)).await;
+                }
+            }));
+            Ok(Response::new(
+                Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx)) as super::ResponseStream<RenameDataBatchResult>
+            ))
+        })
+    }
+
+    pub(super) fn handle_list_dir<'a>(
+        &'a self,
+        request: Request<ListDirRequest>,
+    ) -> BoxFuture<'a, Result<Response<ListDirResponse>, Status>> {
+        Box::pin(async move {
+            let request = request.into_inner();
+            if let Some(disk) = self.find_disk(&request.disk).await? {
+                match disk.list_dir("", &request.volume, &request.dir_path, request.count).await {
+                    Ok(volumes) => Ok(Response::new(ListDirResponse {
+                        success: true,
+                        volumes,
+                        error: None,
+                    })),
+                    Err(err) => Ok(Response::new(ListDirResponse {
+                        success: false,
+                        volumes: Vec::new(),
+                        error: Some(err.into()),
+                    })),
+                }
+            } else {
+                Ok(Response::new(ListDirResponse {
+                    success: false,
+                    volumes: Vec::new(),
+                    error: Some(DiskError::other("cannot find disk".to_string()).into()),
+                }))
+            }
+        })
+    }
+
+    pub(super) fn handle_write<'a>(
+        &'a self,
+        _request: Request<WriteRequest>,
+    ) -> BoxFuture<'a, Result<Response<WriteResponse>, Status>> {
+        Box::pin(async move {
+            unimplemented!("write");
+        })
+    }
+
+    pub(super) fn handle_rename_file<'a>(
+        &'a self,
+        request: Request<RenameFileRequest>,
+    ) -> BoxFuture<'a, Result<Response<RenameFileResponse>, Status>> {
+        Box::pin(async move {
+            verify_disk_mutation_digest(
+                &request,
+                rustfs_protos::canonical_rename_file_request_body(request.get_ref()),
+                "rename_file",
+            )?;
+            let request = request.into_inner();
+            if let Some(disk) = self.find_disk(&request.disk).await? {
+                let result = if request.durable {
+                    disk.rename_file_durable(&request.src_volume, &request.src_path, &request.dst_volume, &request.dst_path)
+                        .await
+                } else {
+                    disk.rename_file(&request.src_volume, &request.src_path, &request.dst_volume, &request.dst_path)
+                        .await
+                };
+                match result {
+                    Ok(_) => Ok(Response::new(RenameFileResponse {
+                        success: true,
+                        durability_applied: request.durable,
+                        error: None,
+                    })),
+                    Err(err) => Ok(Response::new(RenameFileResponse {
+                        success: false,
+                        durability_applied: false,
+                        error: Some(err.into()),
+                    })),
+                }
+            } else {
+                Ok(Response::new(RenameFileResponse {
+                    success: false,
+                    durability_applied: false,
+                    error: Some(DiskError::other("cannot find disk".to_string()).into()),
+                }))
+            }
+        })
+    }
+
+    pub(super) fn handle_rename_part<'a>(
+        &'a self,
+        request: Request<RenamePartRequest>,
+    ) -> BoxFuture<'a, Result<Response<RenamePartResponse>, Status>> {
+        Box::pin(async move {
+            verify_disk_mutation_digest(
+                &request,
+                rustfs_protos::canonical_rename_part_request_body(request.get_ref()),
+                "rename_part",
+            )?;
+            #[cfg(feature = "e2e-test-hooks")]
+            let request_id = super::e2e_rpc_delay::request_id(&request);
+            let request = request.into_inner();
+            if let Some(disk) = self.find_disk(&request.disk).await? {
+                #[cfg(feature = "e2e-test-hooks")]
+                super::e2e_rpc_delay::disk(
+                    super::e2e_rpc_delay::Method::RenamePart,
+                    &request.dst_volume,
+                    &request.dst_path,
+                    request_id.as_deref(),
+                )
+                .await;
+                match disk
+                    .rename_part(
+                        &request.src_volume,
+                        &request.src_path,
+                        &request.dst_volume,
+                        &request.dst_path,
+                        request.meta,
+                    )
+                    .await
+                {
+                    Ok(_) => Ok(Response::new(RenamePartResponse {
+                        success: true,
+                        error: None,
+                    })),
+                    Err(err) => Ok(Response::new(RenamePartResponse {
+                        success: false,
+                        error: Some(err.into()),
+                    })),
+                }
+            } else {
+                Ok(Response::new(RenamePartResponse {
+                    success: false,
+                    error: Some(DiskError::other("cannot find disk".to_string()).into()),
+                }))
+            }
+        })
+    }
+
+    pub(super) fn handle_prepare_part_transaction<'a>(
+        &'a self,
+        request: Request<PreparePartTransactionRequest>,
+    ) -> BoxFuture<'a, Result<Response<PreparePartTransactionResponse>, Status>> {
+        Box::pin(async move {
+            verify_disk_mutation_digest(
+                &request,
+                rustfs_protos::canonical_prepare_part_transaction_request_body(request.get_ref()),
+                "prepare_part_transaction",
+            )?;
+            let request = request.into_inner();
+            if let Some(disk) = self.find_disk(&request.disk).await? {
+                match disk
+                    .prepare_part_transaction(
+                        &request.src_volume,
+                        &request.src_path,
+                        &request.dst_volume,
+                        &request.dst_path,
+                        request.meta,
+                    )
+                    .await
+                {
+                    Ok(()) => Ok(Response::new(PreparePartTransactionResponse {
+                        success: true,
+                        error: None,
+                    })),
+                    Err(err) => Ok(Response::new(PreparePartTransactionResponse {
+                        success: false,
+                        error: Some(err.into()),
+                    })),
+                }
+            } else {
+                Ok(Response::new(PreparePartTransactionResponse {
+                    success: false,
+                    error: Some(DiskError::other("cannot find disk".to_string()).into()),
+                }))
+            }
+        })
+    }
+
+    pub(super) fn handle_recover_delete_transaction<'a>(
+        &'a self,
+        request: Request<RecoverDeleteTransactionRequest>,
+    ) -> BoxFuture<'a, Result<Response<RecoverDeleteTransactionResponse>, Status>> {
+        Box::pin(async move {
+            if request.get_ref().operation.len() > rustfs_protos::DELETE_RECOVERY_MAX_PAYLOAD_BYTES {
+                return Err(Status::resource_exhausted("delete recovery operation exceeds payload limit"));
+            }
+            let body = rustfs_protos::canonical_recover_delete_transaction_request_body(request.get_ref())
+                .map_err(|_| Status::invalid_argument("delete recovery request length cannot be represented"))?;
+            // This additive protocol has no digestless rolling-upgrade exception.
+            verify_tonic_canonical_body_digest(&request, &body)
+                .map_err(|_| Status::permission_denied("delete recovery requires body-bound v2 authentication"))?;
+            let request = request.into_inner();
+            let protocol_version = request.protocol_version;
+            if !matches!(
+                protocol_version,
+                DELETE_RECOVERY_PROTOCOL_VERSION | BOUNDED_DELETE_PREPARE_PROTOCOL_VERSION
+            ) {
+                return Err(Status::unimplemented("incompatible delete recovery protocol"));
+            }
+            let operation: DeleteRecoveryRpcOperation = rustfs_protos::decode_delete_recovery_payload(&request.operation)
+                .map_err(|_| Status::invalid_argument("invalid delete recovery operation"))?;
+            if protocol_version == BOUNDED_DELETE_PREPARE_PROTOCOL_VERSION
+                && !matches!(
+                    operation,
+                    DeleteRecoveryRpcOperation::ApplyVersion { .. } | DeleteRecoveryRpcOperation::ApplyVersions { .. }
+                )
+            {
+                return Err(Status::invalid_argument("bounded prepare protocol requires a delete prepare operation"));
+            }
+            if request.operation.len() > operation.max_wire_payload_bytes() {
+                return Err(Status::resource_exhausted("delete recovery operation exceeds payload limit"));
+            }
+            match &operation {
+                DeleteRecoveryRpcOperation::ApplyVersions { versions, .. }
+                    if versions.len() > 1000
+                        || versions
+                            .iter()
+                            .try_fold(0_usize, |count, versions| count.checked_add(versions.versions.len()))
+                            .is_none_or(|count| count > 1000) =>
+                {
+                    return Err(Status::invalid_argument("recoverable batch delete exceeds 1000 object/version requests"));
+                }
+                DeleteRecoveryRpcOperation::DiscoverBounded { max_entries, .. }
+                    if *max_entries == 0 || *max_entries > DELETE_RECOVERY_MAX_DISCOVERY_ENTRIES =>
+                {
+                    return Err(Status::invalid_argument("invalid bounded delete discovery entry limit"));
+                }
+                DeleteRecoveryRpcOperation::InspectBounded {
+                    transaction,
+                    max_entries,
+                    ..
+                } if transaction.is_nil() || *max_entries == 0 || *max_entries > DELETE_RECOVERY_MAX_INSPECTION_ENTRIES => {
+                    return Err(Status::invalid_argument("invalid bounded delete inspection"));
+                }
+                DeleteRecoveryRpcOperation::SettleBounded(request)
+                    if request.transaction.is_nil()
+                        || request.max_entries == 0
+                        || request.max_entries > DELETE_RECOVERY_MAX_INSPECTION_ENTRIES =>
+                {
+                    return Err(Status::invalid_argument("invalid bounded delete settlement"));
+                }
+                DeleteRecoveryRpcOperation::Discover { limit, .. } if *limit == 0 || *limit > 256 => {
+                    return Err(Status::invalid_argument("delete recovery page limit must be between 1 and 256"));
+                }
+                DeleteRecoveryRpcOperation::Inspect { transaction, .. }
+                | DeleteRecoveryRpcOperation::Settle { transaction, .. }
+                | DeleteRecoveryRpcOperation::TryPublishPrepared { transaction, .. }
+                | DeleteRecoveryRpcOperation::TryFinishAndFinalizePrepared { transaction, .. }
+                    if transaction.is_nil() =>
+                {
+                    return Err(Status::invalid_argument("delete transaction must be a non-nil UUID"));
+                }
+                DeleteRecoveryRpcOperation::TryPublishPrepared { object, .. }
+                | DeleteRecoveryRpcOperation::TryFinishAndFinalizePrepared { object, .. }
+                    if object.starts_with('/') =>
+                {
+                    return Err(Status::invalid_argument("prepared delete recovery requires a relative object key"));
+                }
+                DeleteRecoveryRpcOperation::TryPublishPreparedBatch { items, max_entries }
+                    if items.is_empty()
+                        || items.len() > 1000
+                        || max_entries.is_some_and(|limit| limit > DELETE_RECOVERY_MAX_INSPECTION_ENTRIES)
+                        || items
+                            .iter()
+                            .any(|item| item.transaction.is_nil() || item.object.starts_with('/')) =>
+                {
+                    return Err(Status::invalid_argument("invalid batched prepared delete publication"));
+                }
+                DeleteRecoveryRpcOperation::TryFinishAndFinalizePreparedBatch { items, max_entries }
+                    if items.is_empty()
+                        || items.len() > 1000
+                        || max_entries.is_some_and(|limit| limit > DELETE_RECOVERY_MAX_INSPECTION_ENTRIES)
+                        || items
+                            .iter()
+                            .any(|item| item.transaction.is_nil() || item.object.starts_with('/')) =>
+                {
+                    return Err(Status::invalid_argument("invalid batched prepared delete finalization"));
+                }
+                DeleteRecoveryRpcOperation::ApplyVersion { opts, .. }
+                | DeleteRecoveryRpcOperation::ApplyVersions { opts, .. }
+                    if opts.old_data_dir.is_none_or(|transaction| transaction.is_nil())
+                        || opts.undo_delete
+                        || opts.undo_write
+                        || opts.recursive
+                        || opts.immediate
+                        || opts.orphan_data_dir
+                        || opts.expected_delete_marker.is_some()
+                        || opts
+                            .delete_recovery_bucket_incarnation
+                            .is_some_and(|incarnation| incarnation.is_nil()) =>
+                {
+                    return Err(Status::invalid_argument(
+                        "recoverable delete requires a non-nil transaction and valid apply options",
+                    ));
+                }
+                DeleteRecoveryRpcOperation::ApplyVersion { object, .. } if object.starts_with('/') => {
+                    return Err(Status::invalid_argument("recoverable delete requires a relative object key"));
+                }
+                DeleteRecoveryRpcOperation::ApplyVersions { versions, .. }
+                    if versions.iter().any(|version| version.name.starts_with('/')) =>
+                {
+                    return Err(Status::invalid_argument("recoverable delete requires relative object keys"));
+                }
+                _ => {}
+            }
+            let result = if let Some(disk) = self.find_disk(&request.disk).await? {
+                match operation {
+                    DeleteRecoveryRpcOperation::Exists { object } => disk
+                        .has_delete_transaction_evidence(&request.volume, &object)
+                        .await
+                        .map(|present| DeleteRecoveryRpcReply::Evidence { present }),
+                    DeleteRecoveryRpcOperation::InspectOrphanDataDir { path } => disk
+                        .is_plain_orphan_data_dir(&request.volume, &path)
+                        .await
+                        .map(|plain| DeleteRecoveryRpcReply::OrphanDataDir { plain }),
+                    DeleteRecoveryRpcOperation::ApplyVersion {
+                        object,
+                        file_info,
+                        force_del_marker,
+                        opts,
+                    } => disk
+                        .delete_version_recoverable(&request.volume, &object, *file_info, force_del_marker, opts)
+                        .await
+                        .map(|()| DeleteRecoveryRpcReply::AppliedVersion),
+                    DeleteRecoveryRpcOperation::ApplyVersions { versions, opts } => {
+                        let errors = disk.delete_versions_recoverable(&request.volume, versions, opts).await;
+                        Ok(DeleteRecoveryRpcReply::AppliedVersions(
+                            errors.into_iter().map(|error| error.map(|error| error.to_u32())).collect(),
+                        ))
+                    }
+                    DeleteRecoveryRpcOperation::DiscoverBounded { object, max_entries } => disk
+                        .discover_delete_transactions_bounded(&request.volume, &object, max_entries)
+                        .await
+                        .map(DeleteRecoveryRpcReply::DiscoveredBounded),
+                    DeleteRecoveryRpcOperation::Discover { object, cursor, limit } => disk
+                        .discover_delete_transactions(&request.volume, object.as_deref(), cursor, limit)
+                        .await
+                        .map(DeleteRecoveryRpcReply::Discovered),
+                    DeleteRecoveryRpcOperation::InspectBounded {
+                        object,
+                        transaction,
+                        max_entries,
+                    } => disk
+                        .inspect_delete_transaction_bounded(&request.volume, &object, transaction, max_entries)
+                        .await
+                        .map(DeleteRecoveryRpcReply::InspectedBounded),
+                    DeleteRecoveryRpcOperation::Inspect { object, transaction } => disk
+                        .inspect_delete_transaction(&request.volume, &object, transaction)
+                        .await
+                        .map(DeleteRecoveryRpcReply::Inspected),
+                    DeleteRecoveryRpcOperation::SettleBounded(operation) => disk
+                        .settle_delete_transaction_bounded(&request.volume, operation)
+                        .await
+                        .map(DeleteRecoveryRpcReply::SettledBounded),
+                    DeleteRecoveryRpcOperation::Settle {
+                        object,
+                        transaction,
+                        expected_fingerprint,
+                        action,
+                    } => disk
+                        .settle_delete_transaction(&request.volume, &object, transaction, expected_fingerprint, action)
+                        .await
+                        .map(DeleteRecoveryRpcReply::Settled),
+                    DeleteRecoveryRpcOperation::TryPublishPrepared { object, transaction } => disk
+                        .try_publish_prepared_delete_for_rpc(&request.volume, &object, transaction)
+                        .await
+                        .map(|opt| {
+                            DeleteRecoveryRpcReply::TryPublishedPrepared(
+                                opt.map(|(journal, sole, satisfied)| (Box::new(journal), sole, satisfied)),
+                            )
+                        }),
+                    DeleteRecoveryRpcOperation::TryFinishAndFinalizePrepared {
+                        object,
+                        transaction,
+                        journal,
+                    } => disk
+                        .try_finish_and_finalize_prepared_delete_for_rpc(&request.volume, &object, transaction, &journal)
+                        .await
+                        .map(DeleteRecoveryRpcReply::TryFinishedAndFinalizedPrepared),
+                    DeleteRecoveryRpcOperation::TryPublishPreparedBatch { items, max_entries } => {
+                        disk.try_publish_prepared_delete_batch_for_rpc(&request.volume, items, max_entries)
+                            .await
+                    }
+                    DeleteRecoveryRpcOperation::TryFinishAndFinalizePreparedBatch { items, max_entries } => {
+                        disk.try_finish_and_finalize_prepared_delete_batch_for_rpc(&request.volume, items, max_entries)
+                            .await
+                    }
+                }
+            } else {
+                Err(DiskError::DiskNotFound)
+            };
+            match result {
+                Ok(reply) => {
+                    let result = encode_msgpack_named(&reply, "delete recovery reply")
+                        .map_err(|_| Status::internal("cannot encode delete recovery reply"))?;
+                    if result.len() > rustfs_protos::DELETE_RECOVERY_MAX_PAYLOAD_BYTES {
+                        return Err(Status::resource_exhausted("delete recovery reply exceeds payload limit"));
+                    }
+                    Ok(Response::new(RecoverDeleteTransactionResponse {
+                        success: true,
+                        protocol_version,
+                        result: result.into(),
+                        error: None,
+                    }))
+                }
+                Err(error) => Ok(Response::new(RecoverDeleteTransactionResponse {
+                    success: false,
+                    protocol_version,
+                    result: Bytes::new(),
+                    error: Some(error.into()),
+                })),
+            }
+        })
+    }
+
+    pub(super) fn handle_settle_part_transaction<'a>(
+        &'a self,
+        request: Request<SettlePartTransactionRequest>,
+    ) -> BoxFuture<'a, Result<Response<SettlePartTransactionResponse>, Status>> {
+        Box::pin(async move {
+            verify_disk_mutation_digest(
+                &request,
+                rustfs_protos::canonical_settle_part_transaction_request_body(request.get_ref()),
+                "settle_part_transaction",
+            )?;
+            let request = request.into_inner();
+            if let Some(disk) = self.find_disk(&request.disk).await? {
+                let action = if request.rollback {
+                    PartTransactionAction::Rollback
+                } else {
+                    PartTransactionAction::Commit
+                };
+                match disk.settle_part_transaction(&request.volume, &request.path, action).await {
+                    Ok(()) => Ok(Response::new(SettlePartTransactionResponse {
+                        success: true,
+                        error: None,
+                    })),
+                    Err(err) => Ok(Response::new(SettlePartTransactionResponse {
+                        success: false,
+                        error: Some(err.into()),
+                    })),
+                }
+            } else {
+                Ok(Response::new(SettlePartTransactionResponse {
+                    success: false,
+                    error: Some(DiskError::other("cannot find disk".to_string()).into()),
+                }))
+            }
+        })
+    }
+
+    pub(super) fn handle_check_parts<'a>(
+        &'a self,
+        request: Request<CheckPartsRequest>,
+    ) -> BoxFuture<'a, Result<Response<CheckPartsResponse>, Status>> {
+        Box::pin(async move {
+            let request = request.into_inner();
+            if let Some(disk) = self.find_disk(&request.disk).await? {
+                let file_info = match serde_json::from_str::<FileInfo>(&request.file_info) {
+                    Ok(file_info) => file_info,
+                    Err(err) => {
+                        return Ok(Response::new(CheckPartsResponse {
+                            success: false,
+                            check_parts_resp: "".to_string(),
+                            error: Some(DiskError::other(format!("decode FileInfo failed: {err}")).into()),
+                        }));
+                    }
+                };
+                match disk.check_parts(&request.volume, &request.path, &file_info).await {
+                    Ok(check_parts_resp) => {
+                        let check_parts_resp = match serde_json::to_string(&check_parts_resp) {
+                            Ok(check_parts_resp) => check_parts_resp,
+                            Err(err) => {
+                                return Ok(Response::new(CheckPartsResponse {
+                                    success: false,
+                                    check_parts_resp: String::new(),
+                                    error: Some(DiskError::other(format!("encode data failed: {err}")).into()),
+                                }));
+                            }
+                        };
+                        Ok(Response::new(CheckPartsResponse {
+                            success: true,
+                            check_parts_resp,
+                            error: None,
+                        }))
+                    }
+                    Err(err) => Ok(Response::new(CheckPartsResponse {
+                        success: false,
+                        check_parts_resp: "".to_string(),
+                        error: Some(err.into()),
+                    })),
+                }
+            } else {
+                Ok(Response::new(CheckPartsResponse {
+                    success: false,
+                    check_parts_resp: "".to_string(),
+                    error: Some(DiskError::other("cannot find disk".to_string()).into()),
+                }))
+            }
+        })
+    }
+
+    pub(super) fn handle_read_parts<'a>(
+        &'a self,
+        request: Request<ReadPartsRequest>,
+    ) -> BoxFuture<'a, Result<Response<ReadPartsResponse>, Status>> {
+        Box::pin(async move {
+            let request = request.into_inner();
+            if let Some(disk) = self.find_disk(&request.disk).await? {
+                match disk.read_parts(&request.bucket, &request.paths).await {
+                    Ok(data) => {
+                        let data = match rmp_serde::to_vec(&data) {
+                            Ok(data) => data,
+                            Err(err) => {
+                                return Ok(Response::new(ReadPartsResponse {
+                                    success: false,
+                                    object_part_infos: Bytes::new(),
+                                    error: Some(DiskError::other(format!("encode data failed: {err}")).into()),
+                                }));
+                            }
+                        };
+                        Ok(Response::new(ReadPartsResponse {
+                            success: true,
+                            object_part_infos: Bytes::copy_from_slice(&data),
+                            error: None,
+                        }))
+                    }
+
+                    Err(err) => Ok(Response::new(ReadPartsResponse {
+                        success: false,
+                        object_part_infos: Bytes::new(),
+                        error: Some(err.into()),
+                    })),
+                }
+            } else {
+                Ok(Response::new(ReadPartsResponse {
+                    success: false,
+                    object_part_infos: Bytes::new(),
+                    error: Some(DiskError::other("cannot find disk".to_string()).into()),
+                }))
+            }
+        })
+    }
+
+    pub(super) fn handle_verify_file<'a>(
+        &'a self,
+        request: Request<VerifyFileRequest>,
+    ) -> BoxFuture<'a, Result<Response<VerifyFileResponse>, Status>> {
+        Box::pin(async move {
+            let request = request.into_inner();
+            if let Some(disk) = self.find_disk(&request.disk).await? {
+                let file_info = match serde_json::from_str::<FileInfo>(&request.file_info) {
+                    Ok(file_info) => file_info,
+                    Err(err) => {
+                        return Ok(Response::new(VerifyFileResponse {
+                            success: false,
+                            check_parts_resp: "".to_string(),
+                            error: Some(DiskError::other(format!("decode FileInfo failed: {err}")).into()),
+                        }));
+                    }
+                };
+                match disk.verify_file(&request.volume, &request.path, &file_info).await {
+                    Ok(check_parts_resp) => {
+                        let check_parts_resp = match serde_json::to_string(&check_parts_resp) {
+                            Ok(check_parts_resp) => check_parts_resp,
+                            Err(err) => {
+                                return Ok(Response::new(VerifyFileResponse {
+                                    success: false,
+                                    check_parts_resp: String::new(),
+                                    error: Some(DiskError::other(format!("encode data failed: {err}")).into()),
+                                }));
+                            }
+                        };
+                        Ok(Response::new(VerifyFileResponse {
+                            success: true,
+                            check_parts_resp,
+                            error: None,
+                        }))
+                    }
+                    Err(err) => Ok(Response::new(VerifyFileResponse {
+                        success: false,
+                        check_parts_resp: "".to_string(),
+                        error: Some(err.into()),
+                    })),
+                }
+            } else {
+                Ok(Response::new(VerifyFileResponse {
+                    success: false,
+                    check_parts_resp: "".to_string(),
+                    error: Some(DiskError::other("cannot find disk".to_string()).into()),
+                }))
+            }
+        })
+    }
+
+    pub(super) fn handle_delete<'a>(
+        &'a self,
+        request: Request<DeleteRequest>,
+    ) -> BoxFuture<'a, Result<Response<DeleteResponse>, Status>> {
+        Box::pin(async move {
+            if !request.get_ref().scanner_publication_lease_token.is_empty() {
+                let has_body_digest = request
+                    .metadata()
+                    .get("x-rustfs-content-sha256")
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|value| value != "UNSIGNED-PAYLOAD");
+                if !has_body_digest {
+                    return Err(Status::permission_denied("scanner publication lease delete requires a body-bound digest"));
+                }
+            }
+            verify_disk_mutation_digest(&request, rustfs_protos::canonical_delete_request_body(request.get_ref()), "delete")?;
+            #[cfg(feature = "e2e-test-hooks")]
+            let request_id = super::e2e_rpc_delay::request_id(&request);
+            let request = request.into_inner();
+            if !request.bucket_incarnation_id.is_empty() {
+                if !request.scanner_publication_lease_token.is_empty() {
+                    return Err(Status::invalid_argument("heal incarnation and scanner lease cannot be combined"));
+                }
+                let expected = Uuid::from_slice(&request.bucket_incarnation_id)
+                    .ok()
+                    .filter(|id| !id.is_nil())
+                    .ok_or_else(|| Status::invalid_argument("bucket incarnation must be a non-nil UUID"))?;
+                let LocalMutationTarget::Ready(store) = self.local_mutation_target() else {
+                    return Err(Status::failed_precondition("bucket heal requires a ready storage instance"));
+                };
+                let value = serde_json::from_str::<DeleteOptions>(&request.options)
+                    .map_err(|error| Status::invalid_argument(error.to_string()))?;
+                #[cfg(feature = "e2e-test-hooks")]
+                super::e2e_rpc_delay::disk(
+                    super::e2e_rpc_delay::Method::Delete,
+                    &request.volume,
+                    &request.path,
+                    request_id.as_deref(),
+                )
+                .await;
+                let result = store
+                    .delete_local_path_at_incarnation(&request.disk, (&request.volume, &request.path), value, expected)
+                    .await;
+                return Ok(Response::new(DeleteResponse {
+                    success: result.is_ok(),
+                    error: result.err().map(Into::into),
+                }));
+            }
+            if let Some(disk) = self.find_disk(&request.disk).await? {
+                let options = match serde_json::from_str::<DeleteOptions>(&request.options) {
+                    Ok(options) => options,
+                    Err(err) => {
+                        return Ok(Response::new(DeleteResponse {
+                            success: false,
+                            error: Some(DiskError::other(format!("decode DeleteOptions failed: {err}")).into()),
+                        }));
+                    }
+                };
+                let scanner_publication_lease_token = if request.scanner_publication_lease_token.is_empty() {
+                    None
+                } else {
+                    let token = Uuid::from_slice(&request.scanner_publication_lease_token)
+                        .map_err(|_| Status::invalid_argument("scanner publication lease token must be a UUID"))?;
+                    if token.is_nil() {
+                        return Err(Status::invalid_argument("scanner publication lease token must not be nil"));
+                    }
+                    Some(token)
+                };
+                // The target-side guard spans the complete delete operation. A
+                // lease expiry or movement transition cannot occur between this
+                // validation and the disk delete linearization point.
+                let scanner_publication_lease_guard: Option<Arc<dyn Send + Sync>> =
+                    if let Some(token) = scanner_publication_lease_token {
+                        let Some(store) = self.resolve_object_store() else {
+                            return Ok(Response::new(DeleteResponse {
+                                success: false,
+                                error: Some(DiskError::other("scanner publication lease owner is unavailable").into()),
+                            }));
+                        };
+                        match store.acquire_scanner_publication_lease_guard(token).await {
+                            Ok(guard) => Some(guard as Arc<dyn Send + Sync>),
+                            Err(err) => {
+                                return Ok(Response::new(DeleteResponse {
+                                    success: false,
+                                    error: Some(DiskError::other(err.to_string()).into()),
+                                }));
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                #[cfg(feature = "e2e-test-hooks")]
+                super::e2e_rpc_delay::disk(
+                    super::e2e_rpc_delay::Method::Delete,
+                    &request.volume,
+                    &request.path,
+                    request_id.as_deref(),
+                )
+                .await;
+                match disk
+                    .delete_with_scanner_publication_lease_and_guard(
+                        &request.volume,
+                        &request.path,
+                        options,
+                        scanner_publication_lease_token,
+                        scanner_publication_lease_guard,
+                    )
+                    .await
+                {
+                    Ok(_) => Ok(Response::new(DeleteResponse {
+                        success: true,
+                        error: None,
+                    })),
+                    Err(err) => Ok(Response::new(DeleteResponse {
+                        success: false,
+                        error: Some(err.into()),
+                    })),
+                }
+            } else {
+                Ok(Response::new(DeleteResponse {
+                    success: false,
+                    error: Some(DiskError::other("cannot find disk".to_string()).into()),
+                }))
+            }
+        })
+    }
+
+    pub(super) fn handle_write_all<'a>(
+        &'a self,
+        request: Request<WriteAllRequest>,
+    ) -> BoxFuture<'a, Result<Response<WriteAllResponse>, Status>> {
+        Box::pin(async move {
+            let _duration = InternodeRpcDurationGuard::handler(INTERNODE_OPERATION_GRPC_WRITE_ALL);
+            verify_disk_mutation_digest(
+                &request,
+                rustfs_protos::canonical_write_all_request_body(request.get_ref()),
+                "write_all",
+            )?;
+            let request = request.into_inner();
+            let data_len = request.data.len();
+            let metrics = runtime_sources::current_internode_metrics();
+            metrics.record_incoming_request_for_operation_and_backend(
+                INTERNODE_OPERATION_GRPC_WRITE_ALL,
+                INTERNODE_TRANSPORT_BACKEND_GRPC,
+            );
+            metrics.record_recv_bytes_for_operation_and_backend(
+                INTERNODE_OPERATION_GRPC_WRITE_ALL,
+                INTERNODE_TRANSPORT_BACKEND_GRPC,
+                data_len,
+            );
+            if let Some(disk) = self.find_disk(&request.disk).await? {
+                match disk.write_all(&request.volume, &request.path, request.data).await {
+                    Ok(_) => Ok(Response::new(WriteAllResponse {
+                        success: true,
+                        error: None,
+                    })),
+                    Err(err) => {
+                        metrics.record_error_for_operation_and_backend(
+                            INTERNODE_OPERATION_GRPC_WRITE_ALL,
+                            INTERNODE_TRANSPORT_BACKEND_GRPC,
+                        );
+                        Ok(Response::new(WriteAllResponse {
+                            success: false,
+                            error: Some(err.into()),
+                        }))
+                    }
+                }
+            } else {
+                metrics
+                    .record_error_for_operation_and_backend(INTERNODE_OPERATION_GRPC_WRITE_ALL, INTERNODE_TRANSPORT_BACKEND_GRPC);
+                Ok(Response::new(WriteAllResponse {
+                    success: false,
+                    error: Some(DiskError::other("cannot find disk".to_string()).into()),
+                }))
+            }
+        })
+    }
+
+    pub(super) fn handle_write_format_control<'a>(
+        &'a self,
+        request: Request<WriteFormatControlRequest>,
+    ) -> BoxFuture<'a, Result<Response<WriteAllResponse>, Status>> {
+        Box::pin(async move {
+            let _duration = InternodeRpcDurationGuard::handler(INTERNODE_OPERATION_GRPC_WRITE_ALL);
+            let canonical = rustfs_protos::canonical_write_format_control_request_body(request.get_ref())
+                .map_err(|_| Status::invalid_argument("format control request length cannot be represented"))?;
+            verify_tonic_canonical_body_digest(&request, &canonical)
+                .map_err(|_| Status::permission_denied("format control requires a signed canonical body"))?;
+            validate_format_control_path(&request.get_ref().path)
+                .map_err(|_| Status::invalid_argument("unsupported format control filename"))?;
+            let request = request.into_inner();
+            let metrics = runtime_sources::current_internode_metrics();
+            metrics.record_incoming_request_for_operation_and_backend(
+                INTERNODE_OPERATION_GRPC_WRITE_ALL,
+                INTERNODE_TRANSPORT_BACKEND_GRPC,
+            );
+            metrics.record_recv_bytes_for_operation_and_backend(
+                INTERNODE_OPERATION_GRPC_WRITE_ALL,
+                INTERNODE_TRANSPORT_BACKEND_GRPC,
+                request.data.len(),
+            );
+            let target = self.local_mutation_target();
+            let result = target
+                .write_local_format_control(&request.disk, &request.path, request.data)
+                .await;
+            match result {
+                Ok(()) => Ok(Response::new(WriteAllResponse {
                     success: true,
                     error: None,
                 })),
-                Err(err) => {
+                Err(error) => {
                     metrics.record_error_for_operation_and_backend(
                         INTERNODE_OPERATION_GRPC_WRITE_ALL,
                         INTERNODE_TRANSPORT_BACKEND_GRPC,
                     );
                     Ok(Response::new(WriteAllResponse {
                         success: false,
-                        error: Some(err.into()),
+                        error: Some(error.into()),
                     }))
                 }
             }
-        } else {
-            metrics.record_error_for_operation_and_backend(INTERNODE_OPERATION_GRPC_WRITE_ALL, INTERNODE_TRANSPORT_BACKEND_GRPC);
-            Ok(Response::new(WriteAllResponse {
-                success: false,
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
-        }
+        })
     }
 
-    pub(super) async fn handle_write_format_control(
-        &self,
-        request: Request<WriteFormatControlRequest>,
-    ) -> Result<Response<WriteAllResponse>, Status> {
-        let _duration = InternodeRpcDurationGuard::handler(INTERNODE_OPERATION_GRPC_WRITE_ALL);
-        let canonical = rustfs_protos::canonical_write_format_control_request_body(request.get_ref())
-            .map_err(|_| Status::invalid_argument("format control request length cannot be represented"))?;
-        verify_tonic_canonical_body_digest(&request, &canonical)
-            .map_err(|_| Status::permission_denied("format control requires a signed canonical body"))?;
-        validate_format_control_path(&request.get_ref().path)
-            .map_err(|_| Status::invalid_argument("unsupported format control filename"))?;
-        let request = request.into_inner();
-        let metrics = runtime_sources::current_internode_metrics();
-        metrics.record_incoming_request_for_operation_and_backend(
-            INTERNODE_OPERATION_GRPC_WRITE_ALL,
-            INTERNODE_TRANSPORT_BACKEND_GRPC,
-        );
-        metrics.record_recv_bytes_for_operation_and_backend(
-            INTERNODE_OPERATION_GRPC_WRITE_ALL,
-            INTERNODE_TRANSPORT_BACKEND_GRPC,
-            request.data.len(),
-        );
-        let target = self.local_mutation_target();
-        let result = target
-            .write_local_format_control(&request.disk, &request.path, request.data)
-            .await;
-        match result {
-            Ok(()) => Ok(Response::new(WriteAllResponse {
-                success: true,
-                error: None,
-            })),
-            Err(error) => {
-                metrics
-                    .record_error_for_operation_and_backend(INTERNODE_OPERATION_GRPC_WRITE_ALL, INTERNODE_TRANSPORT_BACKEND_GRPC);
-                Ok(Response::new(WriteAllResponse {
-                    success: false,
-                    error: Some(error.into()),
-                }))
-            }
-        }
-    }
-
-    pub(super) async fn handle_compare_and_update_file(
-        &self,
+    pub(super) fn handle_compare_and_update_file<'a>(
+        &'a self,
         request: Request<CompareAndUpdateFileRequest>,
-    ) -> Result<Response<CompareAndUpdateFileResponse>, Status> {
-        verify_disk_mutation_digest(
-            &request,
-            rustfs_protos::canonical_compare_and_update_file_request_body(request.get_ref()),
-            "compare_and_update_file",
-        )?;
-        let request = request.into_inner();
-        let data_len = request
-            .expected
-            .as_ref()
-            .map_or(0, Bytes::len)
-            .saturating_add(request.replacement.as_ref().map_or(0, Bytes::len));
-        let metrics = runtime_sources::current_internode_metrics();
-        metrics.record_incoming_request_for_operation_and_backend(
-            INTERNODE_OPERATION_GRPC_COMPARE_AND_UPDATE_FILE,
-            INTERNODE_TRANSPORT_BACKEND_GRPC,
-        );
-        metrics.record_recv_bytes_for_operation_and_backend(
-            INTERNODE_OPERATION_GRPC_COMPARE_AND_UPDATE_FILE,
-            INTERNODE_TRANSPORT_BACKEND_GRPC,
-            data_len,
-        );
-        if let Some(disk) = self.find_disk(&request.disk).await? {
-            match disk
-                .compare_and_update_file(&request.volume, &request.path, request.expected, request.replacement)
-                .await
-            {
-                Ok(outcome) => Ok(Response::new(CompareAndUpdateFileResponse {
-                    success: true,
-                    outcome: match outcome {
-                        ConditionalFileUpdate::Updated => CompareAndUpdateFileOutcome::CompareAndUpdateFileUpdated as i32,
-                        ConditionalFileUpdate::Missing => CompareAndUpdateFileOutcome::CompareAndUpdateFileMissing as i32,
-                        ConditionalFileUpdate::Mismatch => CompareAndUpdateFileOutcome::CompareAndUpdateFileMismatch as i32,
-                    },
-                    error: None,
-                })),
-                Err(err) => {
-                    metrics.record_error_for_operation_and_backend(
-                        INTERNODE_OPERATION_GRPC_COMPARE_AND_UPDATE_FILE,
-                        INTERNODE_TRANSPORT_BACKEND_GRPC,
-                    );
-                    Ok(Response::new(CompareAndUpdateFileResponse {
-                        success: false,
-                        outcome: CompareAndUpdateFileOutcome::CompareAndUpdateFileUnspecified as i32,
-                        error: Some(err.into()),
-                    }))
-                }
-            }
-        } else {
-            metrics.record_error_for_operation_and_backend(
+    ) -> BoxFuture<'a, Result<Response<CompareAndUpdateFileResponse>, Status>> {
+        Box::pin(async move {
+            verify_disk_mutation_digest(
+                &request,
+                rustfs_protos::canonical_compare_and_update_file_request_body(request.get_ref()),
+                "compare_and_update_file",
+            )?;
+            let request = request.into_inner();
+            let data_len = request
+                .expected
+                .as_ref()
+                .map_or(0, Bytes::len)
+                .saturating_add(request.replacement.as_ref().map_or(0, Bytes::len));
+            let metrics = runtime_sources::current_internode_metrics();
+            metrics.record_incoming_request_for_operation_and_backend(
                 INTERNODE_OPERATION_GRPC_COMPARE_AND_UPDATE_FILE,
                 INTERNODE_TRANSPORT_BACKEND_GRPC,
             );
-            Ok(Response::new(CompareAndUpdateFileResponse {
-                success: false,
-                outcome: CompareAndUpdateFileOutcome::CompareAndUpdateFileUnspecified as i32,
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
-        }
+            metrics.record_recv_bytes_for_operation_and_backend(
+                INTERNODE_OPERATION_GRPC_COMPARE_AND_UPDATE_FILE,
+                INTERNODE_TRANSPORT_BACKEND_GRPC,
+                data_len,
+            );
+            if let Some(disk) = self.find_disk(&request.disk).await? {
+                match disk
+                    .compare_and_update_file(&request.volume, &request.path, request.expected, request.replacement)
+                    .await
+                {
+                    Ok(outcome) => Ok(Response::new(CompareAndUpdateFileResponse {
+                        success: true,
+                        outcome: match outcome {
+                            ConditionalFileUpdate::Updated => CompareAndUpdateFileOutcome::CompareAndUpdateFileUpdated as i32,
+                            ConditionalFileUpdate::Missing => CompareAndUpdateFileOutcome::CompareAndUpdateFileMissing as i32,
+                            ConditionalFileUpdate::Mismatch => CompareAndUpdateFileOutcome::CompareAndUpdateFileMismatch as i32,
+                        },
+                        error: None,
+                    })),
+                    Err(err) => {
+                        metrics.record_error_for_operation_and_backend(
+                            INTERNODE_OPERATION_GRPC_COMPARE_AND_UPDATE_FILE,
+                            INTERNODE_TRANSPORT_BACKEND_GRPC,
+                        );
+                        Ok(Response::new(CompareAndUpdateFileResponse {
+                            success: false,
+                            outcome: CompareAndUpdateFileOutcome::CompareAndUpdateFileUnspecified as i32,
+                            error: Some(err.into()),
+                        }))
+                    }
+                }
+            } else {
+                metrics.record_error_for_operation_and_backend(
+                    INTERNODE_OPERATION_GRPC_COMPARE_AND_UPDATE_FILE,
+                    INTERNODE_TRANSPORT_BACKEND_GRPC,
+                );
+                Ok(Response::new(CompareAndUpdateFileResponse {
+                    success: false,
+                    outcome: CompareAndUpdateFileOutcome::CompareAndUpdateFileUnspecified as i32,
+                    error: Some(DiskError::other("cannot find disk".to_string()).into()),
+                }))
+            }
+        })
     }
 
-    pub(super) async fn handle_read_all(&self, request: Request<ReadAllRequest>) -> Result<Response<ReadAllResponse>, Status> {
-        let _duration = InternodeRpcDurationGuard::handler(INTERNODE_OPERATION_GRPC_READ_ALL);
-        debug!("read all");
+    pub(super) fn handle_read_all<'a>(
+        &'a self,
+        request: Request<ReadAllRequest>,
+    ) -> BoxFuture<'a, Result<Response<ReadAllResponse>, Status>> {
+        Box::pin(async move {
+            let _duration = InternodeRpcDurationGuard::handler(INTERNODE_OPERATION_GRPC_READ_ALL);
+            debug!("read all");
 
-        let request = request.into_inner();
-        let metrics = runtime_sources::current_internode_metrics();
-        metrics.record_incoming_request_for_operation_and_backend(
-            INTERNODE_OPERATION_GRPC_READ_ALL,
-            INTERNODE_TRANSPORT_BACKEND_GRPC,
-        );
-        if let Some(disk) = self.find_disk(&request.disk).await? {
-            match disk.read_all(&request.volume, &request.path).await {
-                Ok(data) => {
-                    metrics.record_sent_bytes_for_operation_and_backend(
-                        INTERNODE_OPERATION_GRPC_READ_ALL,
-                        INTERNODE_TRANSPORT_BACKEND_GRPC,
-                        data.len(),
-                    );
-                    Ok(Response::new(ReadAllResponse {
-                        success: true,
-                        data,
-                        error: None,
-                    }))
+            let request = request.into_inner();
+            let metrics = runtime_sources::current_internode_metrics();
+            metrics.record_incoming_request_for_operation_and_backend(
+                INTERNODE_OPERATION_GRPC_READ_ALL,
+                INTERNODE_TRANSPORT_BACKEND_GRPC,
+            );
+            if let Some(disk) = self.find_disk(&request.disk).await? {
+                match disk.read_all(&request.volume, &request.path).await {
+                    Ok(data) => {
+                        metrics.record_sent_bytes_for_operation_and_backend(
+                            INTERNODE_OPERATION_GRPC_READ_ALL,
+                            INTERNODE_TRANSPORT_BACKEND_GRPC,
+                            data.len(),
+                        );
+                        Ok(Response::new(ReadAllResponse {
+                            success: true,
+                            data,
+                            error: None,
+                        }))
+                    }
+                    Err(err) => {
+                        metrics.record_error_for_operation_and_backend(
+                            INTERNODE_OPERATION_GRPC_READ_ALL,
+                            INTERNODE_TRANSPORT_BACKEND_GRPC,
+                        );
+                        Ok(Response::new(ReadAllResponse {
+                            success: false,
+                            data: Bytes::new(),
+                            error: Some(err.into()),
+                        }))
+                    }
                 }
-                Err(err) => {
-                    metrics.record_error_for_operation_and_backend(
-                        INTERNODE_OPERATION_GRPC_READ_ALL,
-                        INTERNODE_TRANSPORT_BACKEND_GRPC,
-                    );
-                    Ok(Response::new(ReadAllResponse {
-                        success: false,
-                        data: Bytes::new(),
-                        error: Some(err.into()),
-                    }))
-                }
+            } else {
+                metrics
+                    .record_error_for_operation_and_backend(INTERNODE_OPERATION_GRPC_READ_ALL, INTERNODE_TRANSPORT_BACKEND_GRPC);
+                Ok(Response::new(ReadAllResponse {
+                    success: false,
+                    data: Bytes::new(),
+                    error: Some(DiskError::other("cannot find disk".to_string()).into()),
+                }))
             }
-        } else {
-            metrics.record_error_for_operation_and_backend(INTERNODE_OPERATION_GRPC_READ_ALL, INTERNODE_TRANSPORT_BACKEND_GRPC);
-            Ok(Response::new(ReadAllResponse {
-                success: false,
-                data: Bytes::new(),
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
-        }
+        })
     }
 }
 

@@ -92,14 +92,16 @@ fn with_site_replication_state_read_lock_erased(operation: ErasedReadOp) -> BoxF
 
 /// Run `operation` under the site-replication state transaction boundary:
 /// the distributed state-object write lock.
-pub(crate) async fn with_site_replication_state_lock<T, F, Fut>(operation: F) -> S3Result<T>
+pub(crate) fn with_site_replication_state_lock<T, F, Fut>(operation: F) -> BoxFuture<'static, S3Result<T>>
 where
     T: Send + 'static,
     F: FnOnce(crate::storage_api::site_replication::WriteCommitGuard) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = S3Result<T>> + Send + 'static,
 {
-    let store = current_object_store_handle().ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "Not init"))?;
-    with_site_replication_state_lock_on(store, operation).await
+    Box::pin(async move {
+        let store = current_object_store_handle().ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "Not init"))?;
+        with_site_replication_state_lock_on(store, operation).await
+    })
 }
 
 /// Hold the distributed state-object read lock while `operation` validates a
@@ -107,21 +109,23 @@ where
 /// its receiver cannot write site replication state; peer-edit delivery must
 /// run after this lock is released. Topology writers use the matching write
 /// lock through [`with_site_replication_state_lock`].
-pub(crate) async fn with_site_replication_state_read_lock<T, F, Fut>(operation: F) -> S3Result<T>
+pub(crate) fn with_site_replication_state_read_lock<T, F, Fut>(operation: F) -> BoxFuture<'static, S3Result<T>>
 where
     T: Send + 'static,
     F: FnOnce(SiteReplicationState) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = S3Result<T>> + Send + 'static,
 {
-    let erased: ErasedReadOp = Box::new(move |state| {
-        async move {
-            let value = operation(state).await?;
-            Ok(Box::new(value) as BoxedAny)
-        }
-        .boxed()
-    });
-    let boxed = with_site_replication_state_read_lock_erased(erased).await?;
-    downcast_erased_result(boxed)
+    Box::pin(async move {
+        let erased: ErasedReadOp = Box::new(move |state| {
+            async move {
+                let value = operation(state).await?;
+                Ok(Box::new(value) as BoxedAny)
+            }
+            .boxed()
+        });
+        let boxed = with_site_replication_state_read_lock_erased(erased).await?;
+        downcast_erased_result(boxed)
+    })
 }
 
 /// Context-store variant for callers that resolve their store from an
@@ -130,19 +134,21 @@ where
 /// This is the whole boundary: a state-object write lock serializes writers
 /// in *different* processes, which is what two nodes of one site are and
 /// what a process mutex could never cover.
-pub(crate) async fn with_site_replication_state_lock_on<T, F, Fut>(store: Arc<ECStore>, operation: F) -> S3Result<T>
+pub(crate) fn with_site_replication_state_lock_on<T, F, Fut>(store: Arc<ECStore>, operation: F) -> BoxFuture<'static, S3Result<T>>
 where
     T: Send + 'static,
     F: FnOnce(crate::storage_api::site_replication::WriteCommitGuard) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = S3Result<T>> + Send + 'static,
 {
-    let erased: ErasedWriteOp = Box::new(move |guard| {
-        async move {
-            let value = operation(guard).await?;
-            Ok(Box::new(value) as BoxedAny)
-        }
-        .boxed()
-    });
-    let boxed = with_site_replication_state_lock_on_erased(store, erased).await?;
-    downcast_erased_result(boxed)
+    Box::pin(async move {
+        let erased: ErasedWriteOp = Box::new(move |guard| {
+            async move {
+                let value = operation(guard).await?;
+                Ok(Box::new(value) as BoxedAny)
+            }
+            .boxed()
+        });
+        let boxed = with_site_replication_state_lock_on_erased(store, erased).await?;
+        downcast_erased_result(boxed)
+    })
 }

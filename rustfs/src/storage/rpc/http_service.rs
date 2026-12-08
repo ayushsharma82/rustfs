@@ -37,6 +37,7 @@ use crate::storage::storage_api::runtime_sources_consumer::runtime_sources;
 use crate::storage::storage_api::tonic_rpc_auth_failure_reason;
 use crate::storage::storage_api::{DiskError, FileReader};
 use bytes::{Bytes, BytesMut};
+use futures::future::BoxFuture;
 use futures_util::{Stream, StreamExt, TryStreamExt, stream};
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri};
 use http_body_util::{BodyExt, Limited};
@@ -644,104 +645,108 @@ fn is_internode_rpc_path(path: &str) -> bool {
     path.starts_with(RPC_PREFIX)
 }
 
-async fn handle_internode_rpc(
+fn handle_internode_rpc(
     req: Request<Incoming>,
     #[cfg(feature = "internode-transport")] external: Option<Arc<super::external_transport::InstalledControlService>>,
-) -> Response<Body> {
-    let operation = internode_http_operation(req.uri().path());
-    let started_at = Instant::now();
-    if let Err(response) = verify_internode_rpc_signature(req.uri(), req.method(), req.headers()) {
-        record_internode_rpc_error(operation);
-        let response = *response;
-        emit_internode_rpc_telemetry(started_at, response.status());
-        return response;
-    }
-
-    let wire_background = match rpc_background_admission(req.headers()) {
-        Ok(background) => background,
-        Err(_) => {
-            return response_with_status(StatusCode::FORBIDDEN, "invalid background admission request");
+) -> BoxFuture<'static, Response<Body>> {
+    Box::pin(async move {
+        let operation = internode_http_operation(req.uri().path());
+        let started_at = Instant::now();
+        if let Err(response) = verify_internode_rpc_signature(req.uri(), req.method(), req.headers()) {
+            record_internode_rpc_error(operation);
+            let response = *response;
+            emit_internode_rpc_telemetry(started_at, response.status());
+            return response;
         }
-    };
-    let local_admission = if wire_background || (req.method() == Method::POST && req.uri().path() == NS_SCANNER_PATH) {
-        crate::startup_background::background_node_admission()
-    } else {
-        None
-    };
-    if wire_background && local_admission.is_none() {
-        return response_with_status(StatusCode::SERVICE_UNAVAILABLE, "background resource admission is not enabled");
-    }
-    let inferred_background = !wire_background && local_admission.is_some();
-    let response_future = with_remote_background_io(local_admission.map(RemoteBackgroundIo::new), async move {
-        let method = req.method().clone();
-        let path = req.uri().path();
-        let response = match (method, path) {
-            #[cfg(feature = "internode-transport")]
-            (Method::POST, super::external_transport::CONTROL_PATH) => match external {
-                Some(installed) => match super::external_transport::handle(&installed, req).await {
-                    Ok(reader) => {
-                        let stream = tokio_util::io::ReaderStream::with_capacity(reader, 64 * 1024);
-                        Response::new(Body::from_stream(stream))
-                    }
-                    Err(error) => response_with_status(error.status, error.message),
-                },
-                None => response_with_status(StatusCode::NOT_FOUND, "internode rpc route not found"),
-            },
-            (Method::GET, READ_FILE_STREAM_PATH) | (Method::HEAD, READ_FILE_STREAM_PATH) => handle_read_file(req).await,
-            #[cfg(all(feature = "nixl", target_os = "linux"))]
-            (Method::GET, READ_FILE_NIXL_PATH) => super::nixl_read::handle_read_file_nixl(req).await,
-            #[cfg(all(feature = "nixl", target_os = "linux"))]
-            (Method::PUT, WRITE_FILE_NIXL_PATH) => super::nixl_read::handle_write_file_nixl(req).await,
-            (Method::GET, WALK_DIR_PATH) | (Method::HEAD, WALK_DIR_PATH) => handle_walk_dir(req).await,
-            (Method::GET, NS_SCANNER_PATH) => match parse_query::<NsScannerCapabilityQuery>(&req) {
-                Ok(query) if query.ns_scanner_protocol == Some(NS_SCANNER_PROTOCOL_VERSION) => match query.ns_scanner_challenge {
-                    Some(challenge) if !challenge.is_nil() => ns_scanner_capability_response(challenge, query),
-                    Some(_) | None => response_with_status(StatusCode::BAD_REQUEST, "namespace scanner challenge is invalid"),
-                },
-                Ok(_) => response_with_status(StatusCode::UPGRADE_REQUIRED, "namespace scanner protocol is unsupported"),
-                Err(response) => *response,
-            },
-            (Method::POST, NS_SCANNER_PATH) => handle_ns_scanner(req).await,
-            (Method::GET, PUT_FILE_CAPABILITY_PATH) => match parse_query::<PutFileCapabilityQuery>(&req) {
-                Ok(query) if query.put_file_capability == Some(PUT_FILE_CAPABILITY_VERSION) => {
-                    match query.put_file_challenge.filter(|challenge| !challenge.is_nil()) {
-                        Some(challenge) => put_file_capability_response(challenge),
-                        None => response_with_status(StatusCode::BAD_REQUEST, "put_file capability challenge is invalid"),
-                    }
-                }
-                Ok(_) => response_with_status(StatusCode::UPGRADE_REQUIRED, "put_file capability is unsupported"),
-                Err(response) => *response,
-            },
-            (Method::PUT, PUT_FILE_STREAM_PATH) => handle_put_file(req, false).await,
-            (Method::PUT, PUT_FILE_AUTH_STREAM_PATH) => handle_put_file(req, true).await,
-            _ => response_with_status(StatusCode::NOT_FOUND, "internode rpc route not found"),
+
+        let wire_background = match rpc_background_admission(req.headers()) {
+            Ok(background) => background,
+            Err(_) => {
+                return response_with_status(StatusCode::FORBIDDEN, "invalid background admission request");
+            }
         };
-        if !response.status().is_success() {
-            RemoteBackgroundIo::discard_current_progress();
+        let local_admission = if wire_background || (req.method() == Method::POST && req.uri().path() == NS_SCANNER_PATH) {
+            crate::startup_background::background_node_admission()
+        } else {
+            None
+        };
+        if wire_background && local_admission.is_none() {
+            return response_with_status(StatusCode::SERVICE_UNAVAILABLE, "background resource admission is not enabled");
         }
+        let inferred_background = !wire_background && local_admission.is_some();
+        let response_future = with_remote_background_io(local_admission.map(RemoteBackgroundIo::new), async move {
+            let method = req.method().clone();
+            let path = req.uri().path();
+            let response = match (method, path) {
+                #[cfg(feature = "internode-transport")]
+                (Method::POST, super::external_transport::CONTROL_PATH) => match external {
+                    Some(installed) => match super::external_transport::handle(&installed, req).await {
+                        Ok(reader) => {
+                            let stream = tokio_util::io::ReaderStream::with_capacity(reader, 64 * 1024);
+                            Response::new(Body::from_stream(stream))
+                        }
+                        Err(error) => response_with_status(error.status, error.message),
+                    },
+                    None => response_with_status(StatusCode::NOT_FOUND, "internode rpc route not found"),
+                },
+                (Method::GET, READ_FILE_STREAM_PATH) | (Method::HEAD, READ_FILE_STREAM_PATH) => handle_read_file(req).await,
+                #[cfg(all(feature = "nixl", target_os = "linux"))]
+                (Method::GET, READ_FILE_NIXL_PATH) => super::nixl_read::handle_read_file_nixl(req).await,
+                #[cfg(all(feature = "nixl", target_os = "linux"))]
+                (Method::PUT, WRITE_FILE_NIXL_PATH) => super::nixl_read::handle_write_file_nixl(req).await,
+                (Method::GET, WALK_DIR_PATH) | (Method::HEAD, WALK_DIR_PATH) => handle_walk_dir(req).await,
+                (Method::GET, NS_SCANNER_PATH) => match parse_query::<NsScannerCapabilityQuery>(&req) {
+                    Ok(query) if query.ns_scanner_protocol == Some(NS_SCANNER_PROTOCOL_VERSION) => match query
+                        .ns_scanner_challenge
+                    {
+                        Some(challenge) if !challenge.is_nil() => ns_scanner_capability_response(challenge, query),
+                        Some(_) | None => response_with_status(StatusCode::BAD_REQUEST, "namespace scanner challenge is invalid"),
+                    },
+                    Ok(_) => response_with_status(StatusCode::UPGRADE_REQUIRED, "namespace scanner protocol is unsupported"),
+                    Err(response) => *response,
+                },
+                (Method::POST, NS_SCANNER_PATH) => handle_ns_scanner(req).await,
+                (Method::GET, PUT_FILE_CAPABILITY_PATH) => match parse_query::<PutFileCapabilityQuery>(&req) {
+                    Ok(query) if query.put_file_capability == Some(PUT_FILE_CAPABILITY_VERSION) => {
+                        match query.put_file_challenge.filter(|challenge| !challenge.is_nil()) {
+                            Some(challenge) => put_file_capability_response(challenge),
+                            None => response_with_status(StatusCode::BAD_REQUEST, "put_file capability challenge is invalid"),
+                        }
+                    }
+                    Ok(_) => response_with_status(StatusCode::UPGRADE_REQUIRED, "put_file capability is unsupported"),
+                    Err(response) => *response,
+                },
+                (Method::PUT, PUT_FILE_STREAM_PATH) => handle_put_file(req, false).await,
+                (Method::PUT, PUT_FILE_AUTH_STREAM_PATH) => handle_put_file(req, true).await,
+                _ => response_with_status(StatusCode::NOT_FOUND, "internode rpc route not found"),
+            };
+            if !response.status().is_success() {
+                RemoteBackgroundIo::discard_current_progress();
+            }
+            response
+        });
+        let response = if inferred_background {
+            // Local admission must not change the wire class of nested RPC signatures.
+            with_rpc_background_request(wire_background, response_future).await
+        } else {
+            response_future.await
+        };
+
+        if !response.status().is_success() {
+            record_internode_rpc_error(operation);
+        }
+
+        if let Some(operation) = operation {
+            runtime_sources::current_internode_metrics().record_duration_for_operation_and_backend(
+                operation,
+                INTERNODE_TRANSPORT_BACKEND_TCP_HTTP,
+                started_at.elapsed(),
+            );
+        }
+        emit_internode_rpc_telemetry(started_at, response.status());
+
         response
-    });
-    let response = if inferred_background {
-        // Local admission must not change the wire class of nested RPC signatures.
-        with_rpc_background_request(wire_background, response_future).await
-    } else {
-        response_future.await
-    };
-
-    if !response.status().is_success() {
-        record_internode_rpc_error(operation);
-    }
-
-    if let Some(operation) = operation {
-        runtime_sources::current_internode_metrics().record_duration_for_operation_and_backend(
-            operation,
-            INTERNODE_TRANSPORT_BACKEND_TCP_HTTP,
-            started_at.elapsed(),
-        );
-    }
-    emit_internode_rpc_telemetry(started_at, response.status());
-
-    response
+    })
 }
 
 fn emit_internode_rpc_telemetry(started_at: Instant, status: StatusCode) {
@@ -940,69 +945,72 @@ fn verify_internode_rpc_signature(uri: &Uri, method: &Method, headers: &HeaderMa
     })
 }
 
-async fn handle_read_file(req: Request<Incoming>) -> Response<Body> {
-    if req.method() == Method::HEAD {
-        return empty_ok();
-    }
+fn handle_read_file(req: Request<Incoming>) -> BoxFuture<'static, Response<Body>> {
+    Box::pin(async move {
+        if req.method() == Method::HEAD {
+            return empty_ok();
+        }
 
-    let request_url = req.uri().to_string();
-    let request_method = req.method().clone();
-    let request_id = req
-        .headers()
-        .get(rustfs_utils::http::headers::REQUEST_ID_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("-")
-        .to_owned();
-    let query = match parse_query::<ReadFileQuery>(&req) {
-        Ok(query) => query,
-        Err(response) => return *response,
-    };
-    let stream_auth_nonce =
-        match parse_stream_response_auth(query.stream_auth.as_deref(), query.stream_auth_nonce, *STREAM_RESPONSE_AUTH_STRICT) {
-            Ok(nonce) => nonce,
-            Err(err) => {
-                log_internode_rpc_response_failure!(
-                    StatusCode::FORBIDDEN,
-                    req.uri().path(),
-                    &request_method,
-                    Some(INTERNODE_OPERATION_READ_FILE_STREAM),
-                    "stream_response_auth_invalid",
-                    "rejected",
-                    Some(("disk", query.disk.as_str())),
-                    Some(&err)
-                );
-                return response_with_status(StatusCode::FORBIDDEN, format!("invalid stream response auth: {err}"));
-            }
+        let request_url = req.uri().to_string();
+        let request_method = req.method().clone();
+        let request_id = req
+            .headers()
+            .get(rustfs_utils::http::headers::REQUEST_ID_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("-")
+            .to_owned();
+        let query = match parse_query::<ReadFileQuery>(&req) {
+            Ok(query) => query,
+            Err(response) => return *response,
+        };
+        let stream_auth_nonce =
+            match parse_stream_response_auth(query.stream_auth.as_deref(), query.stream_auth_nonce, *STREAM_RESPONSE_AUTH_STRICT)
+            {
+                Ok(nonce) => nonce,
+                Err(err) => {
+                    log_internode_rpc_response_failure!(
+                        StatusCode::FORBIDDEN,
+                        req.uri().path(),
+                        &request_method,
+                        Some(INTERNODE_OPERATION_READ_FILE_STREAM),
+                        "stream_response_auth_invalid",
+                        "rejected",
+                        Some(("disk", query.disk.as_str())),
+                        Some(&err)
+                    );
+                    return response_with_status(StatusCode::FORBIDDEN, format!("invalid stream response auth: {err}"));
+                }
+            };
+
+        let disk = match find_local_disk_by_ref_for_rpc(&query.disk).await {
+            Ok(disk) => disk,
+            Err(_) => return response_with_status(StatusCode::SERVICE_UNAVAILABLE, "background storage admission deferred"),
+        };
+        let Some(disk) = disk else {
+            warn!(
+                event = EVENT_RPC_REQUEST_REJECTED,
+                component = LOG_COMPONENT_INTERNODE_RPC,
+                subsystem = LOG_SUBSYSTEM_FILE_TRANSFER,
+                operation = INTERNODE_OPERATION_READ_FILE_STREAM,
+                request_id = %request_id,
+                result = "rejected",
+                status_code = StatusCode::BAD_REQUEST.as_u16(),
+                rpc_path = req.uri().path(),
+                method = %req.method(),
+                reason = "disk_not_found",
+                disk = %query.disk,
+                volume = %query.volume,
+                path = %query.path,
+                offset = query.offset,
+                length = query.length,
+                "internode rpc request rejected"
+            );
+            return response_with_status(StatusCode::BAD_REQUEST, "disk not found");
         };
 
-    let disk = match find_local_disk_by_ref_for_rpc(&query.disk).await {
-        Ok(disk) => disk,
-        Err(_) => return response_with_status(StatusCode::SERVICE_UNAVAILABLE, "background storage admission deferred"),
-    };
-    let Some(disk) = disk else {
-        warn!(
-            event = EVENT_RPC_REQUEST_REJECTED,
-            component = LOG_COMPONENT_INTERNODE_RPC,
-            subsystem = LOG_SUBSYSTEM_FILE_TRANSFER,
-            operation = INTERNODE_OPERATION_READ_FILE_STREAM,
-            request_id = %request_id,
-            result = "rejected",
-            status_code = StatusCode::BAD_REQUEST.as_u16(),
-            rpc_path = req.uri().path(),
-            method = %req.method(),
-            reason = "disk_not_found",
-            disk = %query.disk,
-            volume = %query.volume,
-            path = %query.path,
-            offset = query.offset,
-            length = query.length,
-            "internode rpc request rejected"
-        );
-        return response_with_status(StatusCode::BAD_REQUEST, "disk not found");
-    };
-
-    let file =
-        match read_file_stream_with_legacy_meta_fallback(&disk, &query.volume, &query.path, query.offset, query.length).await {
+        let file = match read_file_stream_with_legacy_meta_fallback(&disk, &query.volume, &query.path, query.offset, query.length)
+            .await
+        {
             Ok(file) => file,
             Err(e) => {
                 let message = format!("read file err {e}");
@@ -1011,17 +1019,18 @@ async fn handle_read_file(req: Request<Incoming>) -> Response<Body> {
             }
         };
 
-    runtime_sources::current_internode_metrics().record_incoming_request_for_operation_and_backend(
-        INTERNODE_OPERATION_READ_FILE_STREAM,
-        INTERNODE_TRANSPORT_BACKEND_TCP_HTTP,
-    );
-    let stream_auth = stream_auth_nonce.map(|nonce| StreamResponseAuthContext {
-        domain: StreamResponseAuthDomain::ReadFileStream,
-        url: request_url,
-        method: request_method,
-        nonce,
-    });
-    read_file_response_with_auth(file, query.length, stream_auth)
+        runtime_sources::current_internode_metrics().record_incoming_request_for_operation_and_backend(
+            INTERNODE_OPERATION_READ_FILE_STREAM,
+            INTERNODE_TRANSPORT_BACKEND_TCP_HTTP,
+        );
+        let stream_auth = stream_auth_nonce.map(|nonce| StreamResponseAuthContext {
+            domain: StreamResponseAuthDomain::ReadFileStream,
+            url: request_url,
+            method: request_method,
+            nonce,
+        });
+        read_file_response_with_auth(file, query.length, stream_auth)
+    })
 }
 
 #[cfg(test)]
@@ -1058,30 +1067,33 @@ where
 }
 
 #[cfg(feature = "internode-transport")]
-pub(super) async fn read_external_stream(
-    instance: &Arc<crate::storage::storage_api::InstanceContext>,
+pub(super) fn read_external_stream<'a>(
+    instance: &'a Arc<crate::storage::storage_api::InstanceContext>,
     request: super::external_transport::ReadStreamRequest,
-) -> Result<FileReader, DiskError> {
-    let disk = crate::storage::storage_api::ecstore_internode::external_rpc_disk(instance, &request.disk).await?;
-    let reader =
-        read_file_stream_with_legacy_meta_fallback(&disk, &request.volume, &request.path, request.offset, request.length).await?;
-    let length = (request.length != 0)
-        .then(|| u64::try_from(request.length))
-        .transpose()
-        .map_err(DiskError::other)?;
-    let reader = match length {
-        Some(length) => Box::new(reader.take(length)) as FileReader,
-        None => reader,
-    };
-    let completion = RemoteBackgroundIo::take_current_completion();
-    if length.is_none() && completion.is_none() {
-        return Ok(reader);
-    }
-    Ok(Box::new(ExternalReadCompletion {
-        reader,
-        remaining: length,
-        completion,
-    }))
+) -> BoxFuture<'a, Result<FileReader, DiskError>> {
+    Box::pin(async move {
+        let disk = crate::storage::storage_api::ecstore_internode::external_rpc_disk(instance, &request.disk).await?;
+        let reader =
+            read_file_stream_with_legacy_meta_fallback(&disk, &request.volume, &request.path, request.offset, request.length)
+                .await?;
+        let length = (request.length != 0)
+            .then(|| u64::try_from(request.length))
+            .transpose()
+            .map_err(DiskError::other)?;
+        let reader = match length {
+            Some(length) => Box::new(reader.take(length)) as FileReader,
+            None => reader,
+        };
+        let completion = RemoteBackgroundIo::take_current_completion();
+        if length.is_none() && completion.is_none() {
+            return Ok(reader);
+        }
+        Ok(Box::new(ExternalReadCompletion {
+            reader,
+            remaining: length,
+            completion,
+        }))
+    })
 }
 
 #[cfg(feature = "internode-transport")]
@@ -1122,34 +1134,37 @@ impl tokio::io::AsyncRead for ExternalReadCompletion {
 }
 
 #[cfg(feature = "internode-transport")]
-pub(super) async fn write_external_chunks(
-    instance: &Arc<crate::storage::storage_api::InstanceContext>,
+pub(super) fn write_external_chunks<'a>(
+    instance: &'a Arc<crate::storage::storage_api::InstanceContext>,
     request: super::external_transport::WriteStreamRequest,
-    mut reader: rustfs_rio::ChunkReaderBox,
-) -> Result<u64, DiskError> {
-    let body = stream::poll_fn(move |cx| {
-        Pin::new(reader.as_mut())
-            .poll_read_chunk(cx, DEFAULT_READ_BUFFER_SIZE)
-            .map(Result::transpose)
-    });
-    let disk = crate::storage::storage_api::ecstore_internode::external_rpc_disk(instance, &request.disk).await?;
-    let query = PutFileQuery {
-        disk: request.disk,
-        volume: request.volume,
-        path: request.path,
-        append: request.append,
-        size: request.size,
-        ..Default::default()
-    };
-    write_staged_put_file(&disk, body, &query, StagedWriteAuth::VerifiedStream)
-        .await
-        .map_err(|(_, error)| match error.downcast::<DiskError>() {
-            Ok(error) => *error,
-            Err(error) => match error.downcast::<io::Error>() {
-                Ok(error) => DiskError::from(*error),
-                Err(error) => DiskError::other(error),
-            },
-        })
+    reader: rustfs_rio::ChunkReaderBox,
+) -> BoxFuture<'a, Result<u64, DiskError>> {
+    Box::pin(async move {
+        let mut reader = reader;
+        let body = stream::poll_fn(move |cx| {
+            Pin::new(reader.as_mut())
+                .poll_read_chunk(cx, DEFAULT_READ_BUFFER_SIZE)
+                .map(Result::transpose)
+        });
+        let disk = crate::storage::storage_api::ecstore_internode::external_rpc_disk(instance, &request.disk).await?;
+        let query = PutFileQuery {
+            disk: request.disk,
+            volume: request.volume,
+            path: request.path,
+            append: request.append,
+            size: request.size,
+            ..Default::default()
+        };
+        write_staged_put_file(&disk, body, &query, StagedWriteAuth::VerifiedStream)
+            .await
+            .map_err(|(_, error)| match error.downcast::<DiskError>() {
+                Ok(error) => *error,
+                Err(error) => match error.downcast::<io::Error>() {
+                    Ok(error) => DiskError::from(*error),
+                    Err(error) => DiskError::other(error),
+                },
+            })
+    })
 }
 
 fn read_file_body_stream<R>(
@@ -1204,96 +1219,41 @@ fn read_file_stream_buffer_size(length: usize) -> usize {
     }
 }
 
-async fn handle_walk_dir(req: Request<Incoming>) -> Response<Body> {
-    if req.method() == Method::HEAD {
-        return empty_ok();
-    }
+fn handle_walk_dir(req: Request<Incoming>) -> BoxFuture<'static, Response<Body>> {
+    Box::pin(async move {
+        if req.method() == Method::HEAD {
+            return empty_ok();
+        }
 
-    let request_url = req.uri().to_string();
-    let request_method = req.method().clone();
-    let query = match parse_query::<WalkDirQuery>(&req) {
-        Ok(query) => query,
-        Err(response) => return *response,
-    };
-    let stream_auth_nonce =
-        match parse_stream_response_auth(query.stream_auth.as_deref(), query.stream_auth_nonce, *STREAM_RESPONSE_AUTH_STRICT) {
-            Ok(nonce) => nonce,
-            Err(err) => {
-                log_internode_rpc_response_failure!(
-                    StatusCode::FORBIDDEN,
-                    req.uri().path(),
-                    &request_method,
-                    Some(INTERNODE_OPERATION_WALK_DIR),
-                    "stream_response_auth_invalid",
-                    "rejected",
-                    Some(("disk", query.disk.as_str())),
-                    Some(&err)
-                );
-                return response_with_status(StatusCode::FORBIDDEN, format!("invalid stream response auth: {err}"));
-            }
+        let request_url = req.uri().to_string();
+        let request_method = req.method().clone();
+        let query = match parse_query::<WalkDirQuery>(&req) {
+            Ok(query) => query,
+            Err(response) => return *response,
         };
-    let disk = match find_local_disk_by_ref_for_rpc(&query.disk).await {
-        Ok(disk) => disk,
-        Err(_) => return response_with_status(StatusCode::SERVICE_UNAVAILABLE, "background storage admission deferred"),
-    };
-    let Some(disk) = disk else {
-        warn!(
-            event = EVENT_RPC_REQUEST_REJECTED,
-            component = LOG_COMPONENT_INTERNODE_RPC,
-            subsystem = LOG_SUBSYSTEM_DIRECTORY_WALK,
-            operation = INTERNODE_OPERATION_WALK_DIR,
-            result = "rejected",
-            status_code = StatusCode::BAD_REQUEST.as_u16(),
-            rpc_path = req.uri().path(),
-            method = %req.method(),
-            reason = "disk_not_found",
-            disk = %query.disk,
-            "internode rpc request rejected"
-        );
-        return response_with_status(StatusCode::BAD_REQUEST, "disk not found");
-    };
-
-    let body = match Limited::new(req.into_body(), MAX_ADMIN_REQUEST_BODY_SIZE).collect().await {
-        Ok(body) => body.to_bytes(),
-        Err(e) => {
-            let message = format!("read body err {e}");
-            log_internode_rpc_response_failure!(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                WALK_DIR_PATH,
-                &Method::GET,
-                Some(INTERNODE_OPERATION_WALK_DIR),
-                "request_body_read_failed",
-                "rejected",
-                Some(("disk", query.disk.as_str())),
-                Some(&e)
-            );
-            return response_with_status(StatusCode::PAYLOAD_TOO_LARGE, message);
-        }
-    };
-    // RUSTFS_COMPAT_TODO(rustfs-4648): old clients retry terminal stream failures on an already-used writer. Remove after every supported peer version advertises walk-dir stream completion v1.
-    let propagate_completion_errors = match validate_walk_dir_completion_request(&query, &body) {
-        Some(propagate_completion_errors) => propagate_completion_errors,
-        None => {
-            warn!(
-                event = EVENT_RPC_REQUEST_REJECTED,
-                component = LOG_COMPONENT_INTERNODE_RPC,
-                subsystem = LOG_SUBSYSTEM_DIRECTORY_WALK,
-                operation = INTERNODE_OPERATION_WALK_DIR,
-                result = "rejected",
-                status_code = StatusCode::FORBIDDEN.as_u16(),
-                rpc_path = WALK_DIR_PATH,
-                method = %Method::GET,
-                reason = "request_body_digest_mismatch",
-                "internode rpc request rejected"
-            );
-            return response_with_status(StatusCode::FORBIDDEN, "invalid request body digest");
-        }
-    };
-
-    let args: WalkDirOptions = match serde_json::from_slice(&body) {
-        Ok(args) => args,
-        Err(e) => {
-            let message = format!("unmarshal body err {e}");
+        let stream_auth_nonce =
+            match parse_stream_response_auth(query.stream_auth.as_deref(), query.stream_auth_nonce, *STREAM_RESPONSE_AUTH_STRICT)
+            {
+                Ok(nonce) => nonce,
+                Err(err) => {
+                    log_internode_rpc_response_failure!(
+                        StatusCode::FORBIDDEN,
+                        req.uri().path(),
+                        &request_method,
+                        Some(INTERNODE_OPERATION_WALK_DIR),
+                        "stream_response_auth_invalid",
+                        "rejected",
+                        Some(("disk", query.disk.as_str())),
+                        Some(&err)
+                    );
+                    return response_with_status(StatusCode::FORBIDDEN, format!("invalid stream response auth: {err}"));
+                }
+            };
+        let disk = match find_local_disk_by_ref_for_rpc(&query.disk).await {
+            Ok(disk) => disk,
+            Err(_) => return response_with_status(StatusCode::SERVICE_UNAVAILABLE, "background storage admission deferred"),
+        };
+        let Some(disk) = disk else {
             warn!(
                 event = EVENT_RPC_REQUEST_REJECTED,
                 component = LOG_COMPONENT_INTERNODE_RPC,
@@ -1301,82 +1261,142 @@ async fn handle_walk_dir(req: Request<Incoming>) -> Response<Body> {
                 operation = INTERNODE_OPERATION_WALK_DIR,
                 result = "rejected",
                 status_code = StatusCode::BAD_REQUEST.as_u16(),
-                rpc_path = WALK_DIR_PATH,
-                method = %Method::GET,
-                reason = "request_body_decode_failed",
+                rpc_path = req.uri().path(),
+                method = %req.method(),
+                reason = "disk_not_found",
                 disk = %query.disk,
-                error = %e,
                 "internode rpc request rejected"
             );
-            return response_with_status(StatusCode::BAD_REQUEST, message);
+            return response_with_status(StatusCode::BAD_REQUEST, "disk not found");
+        };
+
+        let body = match Limited::new(req.into_body(), MAX_ADMIN_REQUEST_BODY_SIZE).collect().await {
+            Ok(body) => body.to_bytes(),
+            Err(e) => {
+                let message = format!("read body err {e}");
+                log_internode_rpc_response_failure!(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    WALK_DIR_PATH,
+                    &Method::GET,
+                    Some(INTERNODE_OPERATION_WALK_DIR),
+                    "request_body_read_failed",
+                    "rejected",
+                    Some(("disk", query.disk.as_str())),
+                    Some(&e)
+                );
+                return response_with_status(StatusCode::PAYLOAD_TOO_LARGE, message);
+            }
+        };
+        // RUSTFS_COMPAT_TODO(rustfs-4648): old clients retry terminal stream failures on an already-used writer. Remove after every supported peer version advertises walk-dir stream completion v1.
+        let propagate_completion_errors = match validate_walk_dir_completion_request(&query, &body) {
+            Some(propagate_completion_errors) => propagate_completion_errors,
+            None => {
+                warn!(
+                    event = EVENT_RPC_REQUEST_REJECTED,
+                    component = LOG_COMPONENT_INTERNODE_RPC,
+                    subsystem = LOG_SUBSYSTEM_DIRECTORY_WALK,
+                    operation = INTERNODE_OPERATION_WALK_DIR,
+                    result = "rejected",
+                    status_code = StatusCode::FORBIDDEN.as_u16(),
+                    rpc_path = WALK_DIR_PATH,
+                    method = %Method::GET,
+                    reason = "request_body_digest_mismatch",
+                    "internode rpc request rejected"
+                );
+                return response_with_status(StatusCode::FORBIDDEN, "invalid request body digest");
+            }
+        };
+
+        let args: WalkDirOptions = match serde_json::from_slice(&body) {
+            Ok(args) => args,
+            Err(e) => {
+                let message = format!("unmarshal body err {e}");
+                warn!(
+                    event = EVENT_RPC_REQUEST_REJECTED,
+                    component = LOG_COMPONENT_INTERNODE_RPC,
+                    subsystem = LOG_SUBSYSTEM_DIRECTORY_WALK,
+                    operation = INTERNODE_OPERATION_WALK_DIR,
+                    result = "rejected",
+                    status_code = StatusCode::BAD_REQUEST.as_u16(),
+                    rpc_path = WALK_DIR_PATH,
+                    method = %Method::GET,
+                    reason = "request_body_decode_failed",
+                    disk = %query.disk,
+                    error = %e,
+                    "internode rpc request rejected"
+                );
+                return response_with_status(StatusCode::BAD_REQUEST, message);
+            }
+        };
+
+        let log_disk = query.disk.clone();
+        let log_bucket = args.bucket.clone();
+        let log_base_dir = args.base_dir.clone();
+        let log_recursive = args.recursive;
+        let log_report_notfound = args.report_notfound;
+        let log_filter_prefix = args.filter_prefix.clone();
+        let log_forward_to = args.forward_to.clone();
+        let log_limit = args.limit;
+        let log_disk_id = args.disk_id.clone();
+        let log_skip_total_timeout = args.skip_total_timeout;
+        // Only callers requesting missing-path reporting need a typed pre-stream status.
+        let preflight_missing_path_error = propagate_completion_errors && args.report_notfound;
+        runtime_sources::current_internode_metrics().record_incoming_request_for_operation_and_backend(
+            INTERNODE_OPERATION_WALK_DIR,
+            INTERNODE_TRANSPORT_BACKEND_TCP_HTTP,
+        );
+
+        let stream_auth = stream_auth_nonce.map(|nonce| StreamResponseAuthContext {
+            domain: StreamResponseAuthDomain::WalkDir,
+            url: request_url,
+            method: request_method,
+            nonce,
+        });
+        let has_stream_auth = stream_auth.is_some();
+        let body = walk_dir_response_body_with_auth(
+            propagate_completion_errors,
+            preflight_missing_path_error,
+            stream_auth,
+            move |mut writer| async move {
+                walk_dir_with_legacy_meta_fallback(&disk, args, &mut writer)
+                    .await
+                    .map_err(|e| {
+                        warn!(
+                            event = EVENT_RPC_BACKGROUND_TASK_FAILED,
+                            component = LOG_COMPONENT_INTERNODE_RPC,
+                            subsystem = LOG_SUBSYSTEM_DIRECTORY_WALK,
+                            operation = INTERNODE_OPERATION_WALK_DIR,
+                            result = "failed",
+                            disk = %log_disk,
+                            bucket = %log_bucket,
+                            base_dir = %log_base_dir,
+                            recursive = log_recursive,
+                            report_notfound = log_report_notfound,
+                            filter_prefix = ?log_filter_prefix,
+                            forward_to = ?log_forward_to,
+                            limit = log_limit,
+                            disk_id = %log_disk_id,
+                            skip_total_timeout = log_skip_total_timeout,
+                            error = %e,
+                            "internode rpc background task failed"
+                        );
+                        e
+                    })
+            },
+        )
+        .await;
+
+        let body = match body {
+            Ok(body) => body,
+            Err(error) => return response_with_disk_error(&error, error.to_string()),
+        };
+
+        let mut builder = Response::builder().status(StatusCode::OK);
+        if has_stream_auth {
+            builder = builder.header(STREAM_RESPONSE_AUTH_HEADER, STREAM_RESPONSE_AUTH_V1);
         }
-    };
-
-    let log_disk = query.disk.clone();
-    let log_bucket = args.bucket.clone();
-    let log_base_dir = args.base_dir.clone();
-    let log_recursive = args.recursive;
-    let log_report_notfound = args.report_notfound;
-    let log_filter_prefix = args.filter_prefix.clone();
-    let log_forward_to = args.forward_to.clone();
-    let log_limit = args.limit;
-    let log_disk_id = args.disk_id.clone();
-    let log_skip_total_timeout = args.skip_total_timeout;
-    // Only callers requesting missing-path reporting need a typed pre-stream status.
-    let preflight_missing_path_error = propagate_completion_errors && args.report_notfound;
-    runtime_sources::current_internode_metrics()
-        .record_incoming_request_for_operation_and_backend(INTERNODE_OPERATION_WALK_DIR, INTERNODE_TRANSPORT_BACKEND_TCP_HTTP);
-
-    let stream_auth = stream_auth_nonce.map(|nonce| StreamResponseAuthContext {
-        domain: StreamResponseAuthDomain::WalkDir,
-        url: request_url,
-        method: request_method,
-        nonce,
-    });
-    let has_stream_auth = stream_auth.is_some();
-    let body = walk_dir_response_body_with_auth(
-        propagate_completion_errors,
-        preflight_missing_path_error,
-        stream_auth,
-        move |mut writer| async move {
-            walk_dir_with_legacy_meta_fallback(&disk, args, &mut writer)
-                .await
-                .map_err(|e| {
-                    warn!(
-                        event = EVENT_RPC_BACKGROUND_TASK_FAILED,
-                        component = LOG_COMPONENT_INTERNODE_RPC,
-                        subsystem = LOG_SUBSYSTEM_DIRECTORY_WALK,
-                        operation = INTERNODE_OPERATION_WALK_DIR,
-                        result = "failed",
-                        disk = %log_disk,
-                        bucket = %log_bucket,
-                        base_dir = %log_base_dir,
-                        recursive = log_recursive,
-                        report_notfound = log_report_notfound,
-                        filter_prefix = ?log_filter_prefix,
-                        forward_to = ?log_forward_to,
-                        limit = log_limit,
-                        disk_id = %log_disk_id,
-                        skip_total_timeout = log_skip_total_timeout,
-                        error = %e,
-                        "internode rpc background task failed"
-                    );
-                    e
-                })
-        },
-    )
-    .await;
-
-    let body = match body {
-        Ok(body) => body,
-        Err(error) => return response_with_disk_error(&error, error.to_string()),
-    };
-
-    let mut builder = Response::builder().status(StatusCode::OK);
-    if has_stream_auth {
-        builder = builder.header(STREAM_RESPONSE_AUTH_HEADER, STREAM_RESPONSE_AUTH_V1);
-    }
-    builder.body(body).expect("failed to build walk dir response")
+        builder.body(body).expect("failed to build walk dir response")
+    })
 }
 
 fn legacy_meta_bucket_alias(volume: &str) -> Option<String> {
@@ -1393,153 +1413,99 @@ fn legacy_meta_alias_can_retry(error: &DiskError, volume: &str) -> bool {
     matches!(error, DiskError::FileNotFound | DiskError::VolumeNotFound) && legacy_meta_bucket_alias(volume).is_some()
 }
 
-pub(super) async fn read_file_stream_with_legacy_meta_fallback(
-    disk: &DiskStore,
-    volume: &str,
-    path: &str,
+pub(super) fn read_file_stream_with_legacy_meta_fallback<'a>(
+    disk: &'a DiskStore,
+    volume: &'a str,
+    path: &'a str,
     offset: usize,
     length: usize,
-) -> Result<FileReader, DiskError> {
-    match disk.read_file_stream(volume, path, offset, length).await {
-        Ok(file) => Ok(file),
-        // A legacy format is migration evidence. Substituting the RustFS
-        // format would grant remote peers authority they did not establish.
-        Err(error)
-            if !(volume == MIGRATING_META_BUCKET && path == "format.json") && legacy_meta_alias_can_retry(&error, volume) =>
-        {
-            let alias = legacy_meta_bucket_alias(volume).expect("legacy meta alias checked before retry");
-            disk.read_file_stream(&alias, path, offset, length).await
+) -> BoxFuture<'a, Result<FileReader, DiskError>> {
+    Box::pin(async move {
+        match disk.read_file_stream(volume, path, offset, length).await {
+            Ok(file) => Ok(file),
+            // A legacy format is migration evidence. Substituting the RustFS
+            // format would grant remote peers authority they did not establish.
+            Err(error)
+                if !(volume == MIGRATING_META_BUCKET && path == "format.json") && legacy_meta_alias_can_retry(&error, volume) =>
+            {
+                let alias = legacy_meta_bucket_alias(volume).expect("legacy meta alias checked before retry");
+                disk.read_file_stream(&alias, path, offset, length).await
+            }
+            Err(error) => Err(error),
         }
-        Err(error) => Err(error),
-    }
+    })
 }
 
-async fn walk_dir_with_legacy_meta_fallback<W: tokio::io::AsyncWrite + Unpin + Send>(
-    disk: &DiskStore,
+fn walk_dir_with_legacy_meta_fallback<'a, W: tokio::io::AsyncWrite + Unpin + Send + 'a>(
+    disk: &'a DiskStore,
     args: WalkDirOptions,
-    writer: &mut W,
-) -> Result<(), DiskError> {
-    let original_bucket = args.bucket.clone();
-    match disk.walk_dir(args.clone(), writer).await {
-        Ok(()) => Ok(()),
-        Err(error) if legacy_meta_alias_can_retry(&error, &original_bucket) => {
-            let mut retry_args = args;
-            retry_args.bucket = legacy_meta_bucket_alias(&original_bucket).expect("legacy meta alias checked before retry");
-            disk.walk_dir(retry_args, writer).await
+    writer: &'a mut W,
+) -> BoxFuture<'a, Result<(), DiskError>> {
+    Box::pin(async move {
+        let original_bucket = args.bucket.clone();
+        match disk.walk_dir(args.clone(), writer).await {
+            Ok(()) => Ok(()),
+            Err(error) if legacy_meta_alias_can_retry(&error, &original_bucket) => {
+                let mut retry_args = args;
+                retry_args.bucket = legacy_meta_bucket_alias(&original_bucket).expect("legacy meta alias checked before retry");
+                disk.walk_dir(retry_args, writer).await
+            }
+            Err(error) => Err(error),
         }
-        Err(error) => Err(error),
-    }
+    })
 }
 
-async fn handle_ns_scanner(req: Request<Incoming>) -> Response<Body> {
-    let query = match parse_query::<NsScannerQuery>(&req) {
-        Ok(query) => query,
-        Err(response) => return *response,
-    };
-    if !ns_scanner_server_epoch_matches(query.ns_scanner_server_epoch) {
-        warn!(
-            event = EVENT_RPC_REQUEST_REJECTED,
-            component = LOG_COMPONENT_INTERNODE_RPC,
-            subsystem = LOG_SUBSYSTEM_NAMESPACE_SCANNER,
-            operation = INTERNODE_OPERATION_NS_SCANNER,
-            result = "rejected",
-            status_code = StatusCode::CONFLICT.as_u16(),
-            rpc_path = NS_SCANNER_PATH,
-            method = %Method::POST,
-            reason = "server_epoch_mismatch",
-            "internode rpc request rejected"
-        );
-        return response_with_status(StatusCode::CONFLICT, "namespace scanner server epoch is stale");
-    }
-    let disk = match tokio::time::timeout(NS_SCANNER_PREFLIGHT_TIMEOUT, find_local_disk_by_ref_for_scanner_rpc(&query.disk)).await
-    {
-        Ok(Ok(disk)) => disk,
-        Ok(Err(_)) | Err(_) => {
-            return response_with_status(StatusCode::SERVICE_UNAVAILABLE, "background storage admission deferred");
-        }
-    };
-    let Some(disk) = disk else {
-        warn!(
-            event = EVENT_RPC_REQUEST_REJECTED,
-            component = LOG_COMPONENT_INTERNODE_RPC,
-            subsystem = LOG_SUBSYSTEM_NAMESPACE_SCANNER,
-            operation = INTERNODE_OPERATION_NS_SCANNER,
-            result = "rejected",
-            status_code = StatusCode::BAD_REQUEST.as_u16(),
-            rpc_path = NS_SCANNER_PATH,
-            method = %Method::POST,
-            reason = "disk_not_found",
-            disk = %query.disk,
-            "internode rpc request rejected"
-        );
-        return response_with_status(StatusCode::BAD_REQUEST, "disk not found");
-    };
-    if let Err(err) = rustfs_scanner::preflight_remote_scanner_request(
-        disk.as_ref(),
-        query.ns_scanner_session_id,
-        query.ns_scanner_cycle,
-        query.ns_scanner_leader_epoch,
-        query.ns_scanner_session_sequence,
-    ) {
-        let (status, reason, message) = remote_scanner_claim_rejection(&err);
-        warn!(
-            event = EVENT_RPC_REQUEST_REJECTED,
-            component = LOG_COMPONENT_INTERNODE_RPC,
-            subsystem = LOG_SUBSYSTEM_NAMESPACE_SCANNER,
-            operation = INTERNODE_OPERATION_NS_SCANNER,
-            result = "rejected",
-            status_code = status.as_u16(),
-            rpc_path = NS_SCANNER_PATH,
-            method = %Method::POST,
-            reason,
-            disk = %query.disk,
-            error = %err,
-            "internode rpc request rejected"
-        );
-        return response_with_status(status, message);
-    }
-    if let Err(err) =
-        rustfs_scanner::validate_remote_scanner_request_fence(query.ns_scanner_cycle, query.ns_scanner_leader_epoch).await
-    {
-        warn!(
-            event = EVENT_RPC_REQUEST_REJECTED,
-            component = LOG_COMPONENT_INTERNODE_RPC,
-            subsystem = LOG_SUBSYSTEM_NAMESPACE_SCANNER,
-            operation = INTERNODE_OPERATION_NS_SCANNER,
-            result = "rejected",
-            status_code = StatusCode::CONFLICT.as_u16(),
-            rpc_path = NS_SCANNER_PATH,
-            method = %Method::POST,
-            reason = "scanner_cycle_mismatch",
-            disk = %query.disk,
-            error = %err,
-            "internode rpc request rejected"
-        );
-        return response_with_status(StatusCode::CONFLICT, "namespace scanner cycle does not match persisted state");
-    }
-    // Acquire the per-disk permit before reading the request body. This bounds
-    // slow or duplicated authenticated uploads to one request per physical disk;
-    // dropping the request on timeout releases the permit without consuming its
-    // replay sequence.
-    let admission = match rustfs_scanner::admit_remote_scanner_request(disk.as_ref()) {
-        Ok(admission) => admission,
-        Err(rustfs_scanner::ScannerError::RemoteDiskBusy) => {
+fn handle_ns_scanner(req: Request<Incoming>) -> BoxFuture<'static, Response<Body>> {
+    Box::pin(async move {
+        let query = match parse_query::<NsScannerQuery>(&req) {
+            Ok(query) => query,
+            Err(response) => return *response,
+        };
+        if !ns_scanner_server_epoch_matches(query.ns_scanner_server_epoch) {
             warn!(
                 event = EVENT_RPC_REQUEST_REJECTED,
                 component = LOG_COMPONENT_INTERNODE_RPC,
                 subsystem = LOG_SUBSYSTEM_NAMESPACE_SCANNER,
                 operation = INTERNODE_OPERATION_NS_SCANNER,
                 result = "rejected",
-                status_code = StatusCode::TOO_MANY_REQUESTS.as_u16(),
+                status_code = StatusCode::CONFLICT.as_u16(),
                 rpc_path = NS_SCANNER_PATH,
                 method = %Method::POST,
-                reason = "disk_scan_already_active",
+                reason = "server_epoch_mismatch",
+                "internode rpc request rejected"
+            );
+            return response_with_status(StatusCode::CONFLICT, "namespace scanner server epoch is stale");
+        }
+        let disk =
+            match tokio::time::timeout(NS_SCANNER_PREFLIGHT_TIMEOUT, find_local_disk_by_ref_for_scanner_rpc(&query.disk)).await {
+                Ok(Ok(disk)) => disk,
+                Ok(Err(_)) | Err(_) => {
+                    return response_with_status(StatusCode::SERVICE_UNAVAILABLE, "background storage admission deferred");
+                }
+            };
+        let Some(disk) = disk else {
+            warn!(
+                event = EVENT_RPC_REQUEST_REJECTED,
+                component = LOG_COMPONENT_INTERNODE_RPC,
+                subsystem = LOG_SUBSYSTEM_NAMESPACE_SCANNER,
+                operation = INTERNODE_OPERATION_NS_SCANNER,
+                result = "rejected",
+                status_code = StatusCode::BAD_REQUEST.as_u16(),
+                rpc_path = NS_SCANNER_PATH,
+                method = %Method::POST,
+                reason = "disk_not_found",
                 disk = %query.disk,
                 "internode rpc request rejected"
             );
-            return response_with_status(StatusCode::TOO_MANY_REQUESTS, "namespace scanner disk is already active");
-        }
-        Err(err) => {
+            return response_with_status(StatusCode::BAD_REQUEST, "disk not found");
+        };
+        if let Err(err) = rustfs_scanner::preflight_remote_scanner_request(
+            disk.as_ref(),
+            query.ns_scanner_session_id,
+            query.ns_scanner_cycle,
+            query.ns_scanner_leader_epoch,
+            query.ns_scanner_session_sequence,
+        ) {
             let (status, reason, message) = remote_scanner_claim_rejection(&err);
             warn!(
                 event = EVENT_RPC_REQUEST_REJECTED,
@@ -1557,166 +1523,228 @@ async fn handle_ns_scanner(req: Request<Incoming>) -> Response<Body> {
             );
             return response_with_status(status, message);
         }
-    };
-    let body = match tokio::time::timeout(
-        NS_SCANNER_REQUEST_BODY_TIMEOUT,
-        Limited::new(req.into_body(), rustfs_scanner::NS_SCANNER_MAX_REQUEST_BODY_SIZE).collect(),
-    )
-    .await
-    {
-        Ok(Ok(body)) => body.to_bytes(),
-        Ok(Err(err)) => {
-            log_internode_rpc_response_failure!(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                NS_SCANNER_PATH,
-                &Method::POST,
-                Some(INTERNODE_OPERATION_NS_SCANNER),
-                "request_body_read_failed",
-                "rejected",
-                Some(("disk", query.disk.as_str())),
-                Some(&err)
-            );
-            return response_with_status(StatusCode::PAYLOAD_TOO_LARGE, "namespace scanner request body is too large");
-        }
-        Err(_) => {
+        if let Err(err) =
+            rustfs_scanner::validate_remote_scanner_request_fence(query.ns_scanner_cycle, query.ns_scanner_leader_epoch).await
+        {
             warn!(
                 event = EVENT_RPC_REQUEST_REJECTED,
                 component = LOG_COMPONENT_INTERNODE_RPC,
                 subsystem = LOG_SUBSYSTEM_NAMESPACE_SCANNER,
                 operation = INTERNODE_OPERATION_NS_SCANNER,
                 result = "rejected",
-                status_code = StatusCode::REQUEST_TIMEOUT.as_u16(),
+                status_code = StatusCode::CONFLICT.as_u16(),
                 rpc_path = NS_SCANNER_PATH,
                 method = %Method::POST,
-                reason = "request_body_timeout",
-                disk = %query.disk,
-                "internode rpc request rejected"
-            );
-            return response_with_status(StatusCode::REQUEST_TIMEOUT, "namespace scanner request body timed out");
-        }
-    };
-
-    if !verify_ns_scanner_body_digest(&query, &body) {
-        warn!(
-            event = EVENT_RPC_REQUEST_REJECTED,
-            component = LOG_COMPONENT_INTERNODE_RPC,
-            subsystem = LOG_SUBSYSTEM_NAMESPACE_SCANNER,
-            operation = INTERNODE_OPERATION_NS_SCANNER,
-            result = "rejected",
-            status_code = StatusCode::FORBIDDEN.as_u16(),
-            rpc_path = NS_SCANNER_PATH,
-            method = %Method::POST,
-            reason = "request_body_digest_mismatch",
-            disk = %query.disk,
-            "internode rpc request rejected"
-        );
-        return response_with_status(StatusCode::FORBIDDEN, "invalid request body digest");
-    }
-
-    let request = match rustfs_scanner::decode_remote_scanner_request(&body) {
-        Ok(request) => request,
-        Err(err) => {
-            warn!(
-                event = EVENT_RPC_REQUEST_REJECTED,
-                component = LOG_COMPONENT_INTERNODE_RPC,
-                subsystem = LOG_SUBSYSTEM_NAMESPACE_SCANNER,
-                operation = INTERNODE_OPERATION_NS_SCANNER,
-                result = "rejected",
-                status_code = StatusCode::BAD_REQUEST.as_u16(),
-                rpc_path = NS_SCANNER_PATH,
-                method = %Method::POST,
-                reason = "request_body_decode_failed",
+                reason = "scanner_cycle_mismatch",
                 disk = %query.disk,
                 error = %err,
                 "internode rpc request rejected"
             );
-            return response_with_status(StatusCode::BAD_REQUEST, "invalid namespace scanner request");
+            return response_with_status(StatusCode::CONFLICT, "namespace scanner cycle does not match persisted state");
         }
-    };
-    if !rustfs_scanner::remote_scanner_request_matches_envelope(
-        &request,
-        query.ns_scanner_request_id,
-        query.ns_scanner_server_epoch,
-        query.ns_scanner_session_id,
-        query.ns_scanner_session_sequence,
-        query.ns_scanner_cycle,
-        query.ns_scanner_leader_epoch,
-    ) {
-        warn!(
-            event = EVENT_RPC_REQUEST_REJECTED,
-            component = LOG_COMPONENT_INTERNODE_RPC,
-            subsystem = LOG_SUBSYSTEM_NAMESPACE_SCANNER,
-            operation = INTERNODE_OPERATION_NS_SCANNER,
-            result = "rejected",
-            status_code = StatusCode::FORBIDDEN.as_u16(),
-            rpc_path = NS_SCANNER_PATH,
-            method = %Method::POST,
-            reason = "request_envelope_mismatch",
-            disk = %query.disk,
-            "internode rpc request rejected"
-        );
-        return response_with_status(StatusCode::FORBIDDEN, "namespace scanner request envelope mismatch");
-    }
-    if let Err(err) = rustfs_scanner::claim_remote_scanner_request(
-        disk.as_ref(),
-        query.ns_scanner_session_id,
-        query.ns_scanner_cycle,
-        query.ns_scanner_leader_epoch,
-        query.ns_scanner_session_sequence,
-    ) {
-        let (status, reason, message) = remote_scanner_claim_rejection(&err);
-        warn!(
-            event = EVENT_RPC_REQUEST_REJECTED,
-            component = LOG_COMPONENT_INTERNODE_RPC,
-            subsystem = LOG_SUBSYSTEM_NAMESPACE_SCANNER,
-            operation = INTERNODE_OPERATION_NS_SCANNER,
-            result = "rejected",
-            status_code = status.as_u16(),
-            rpc_path = NS_SCANNER_PATH,
-            method = %Method::POST,
-            reason,
-            disk = %query.disk,
-            error = %err,
-            "internode rpc request rejected"
-        );
-        return response_with_status(status, message);
-    }
-
-    let metrics = runtime_sources::current_internode_metrics();
-    metrics
-        .record_incoming_request_for_operation_and_backend(INTERNODE_OPERATION_NS_SCANNER, INTERNODE_TRANSPORT_BACKEND_TCP_HTTP);
-    metrics.record_recv_bytes_for_operation_and_backend(
-        INTERNODE_OPERATION_NS_SCANNER,
-        INTERNODE_TRANSPORT_BACKEND_TCP_HTTP,
-        body.len(),
-    );
-
-    let log_disk = query.disk;
-    let response_body = ns_scanner_response_body(move |writer, disconnect| async move {
-        let _admission = admission;
-        let memory = writer.memory_budget();
-        rustfs_scanner::serve_remote_scanner_request_with_memory(disk, request, writer, disconnect, memory)
-            .await
-            .map_err(|err| {
-                error!(
-                    event = EVENT_RPC_BACKGROUND_TASK_FAILED,
+        // Acquire the per-disk permit before reading the request body. This bounds
+        // slow or duplicated authenticated uploads to one request per physical disk;
+        // dropping the request on timeout releases the permit without consuming its
+        // replay sequence.
+        let admission = match rustfs_scanner::admit_remote_scanner_request(disk.as_ref()) {
+            Ok(admission) => admission,
+            Err(rustfs_scanner::ScannerError::RemoteDiskBusy) => {
+                warn!(
+                    event = EVENT_RPC_REQUEST_REJECTED,
                     component = LOG_COMPONENT_INTERNODE_RPC,
                     subsystem = LOG_SUBSYSTEM_NAMESPACE_SCANNER,
                     operation = INTERNODE_OPERATION_NS_SCANNER,
-                    result = "failed",
-                    disk = %log_disk,
-                    error = %err,
-                    "internode rpc background task failed"
+                    result = "rejected",
+                    status_code = StatusCode::TOO_MANY_REQUESTS.as_u16(),
+                    rpc_path = NS_SCANNER_PATH,
+                    method = %Method::POST,
+                    reason = "disk_scan_already_active",
+                    disk = %query.disk,
+                    "internode rpc request rejected"
                 );
-                io::Error::other("remote namespace scanner failed")
-            })
-    });
+                return response_with_status(StatusCode::TOO_MANY_REQUESTS, "namespace scanner disk is already active");
+            }
+            Err(err) => {
+                let (status, reason, message) = remote_scanner_claim_rejection(&err);
+                warn!(
+                    event = EVENT_RPC_REQUEST_REJECTED,
+                    component = LOG_COMPONENT_INTERNODE_RPC,
+                    subsystem = LOG_SUBSYSTEM_NAMESPACE_SCANNER,
+                    operation = INTERNODE_OPERATION_NS_SCANNER,
+                    result = "rejected",
+                    status_code = status.as_u16(),
+                    rpc_path = NS_SCANNER_PATH,
+                    method = %Method::POST,
+                    reason,
+                    disk = %query.disk,
+                    error = %err,
+                    "internode rpc request rejected"
+                );
+                return response_with_status(status, message);
+            }
+        };
+        let body = match tokio::time::timeout(
+            NS_SCANNER_REQUEST_BODY_TIMEOUT,
+            Limited::new(req.into_body(), rustfs_scanner::NS_SCANNER_MAX_REQUEST_BODY_SIZE).collect(),
+        )
+        .await
+        {
+            Ok(Ok(body)) => body.to_bytes(),
+            Ok(Err(err)) => {
+                log_internode_rpc_response_failure!(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    NS_SCANNER_PATH,
+                    &Method::POST,
+                    Some(INTERNODE_OPERATION_NS_SCANNER),
+                    "request_body_read_failed",
+                    "rejected",
+                    Some(("disk", query.disk.as_str())),
+                    Some(&err)
+                );
+                return response_with_status(StatusCode::PAYLOAD_TOO_LARGE, "namespace scanner request body is too large");
+            }
+            Err(_) => {
+                warn!(
+                    event = EVENT_RPC_REQUEST_REJECTED,
+                    component = LOG_COMPONENT_INTERNODE_RPC,
+                    subsystem = LOG_SUBSYSTEM_NAMESPACE_SCANNER,
+                    operation = INTERNODE_OPERATION_NS_SCANNER,
+                    result = "rejected",
+                    status_code = StatusCode::REQUEST_TIMEOUT.as_u16(),
+                    rpc_path = NS_SCANNER_PATH,
+                    method = %Method::POST,
+                    reason = "request_body_timeout",
+                    disk = %query.disk,
+                    "internode rpc request rejected"
+                );
+                return response_with_status(StatusCode::REQUEST_TIMEOUT, "namespace scanner request body timed out");
+            }
+        };
 
-    let mut response = Response::new(response_body);
-    response
-        .headers_mut()
-        .insert(http::header::CONTENT_TYPE, HeaderValue::from_static("application/msgpack"));
-    response
+        if !verify_ns_scanner_body_digest(&query, &body) {
+            warn!(
+                event = EVENT_RPC_REQUEST_REJECTED,
+                component = LOG_COMPONENT_INTERNODE_RPC,
+                subsystem = LOG_SUBSYSTEM_NAMESPACE_SCANNER,
+                operation = INTERNODE_OPERATION_NS_SCANNER,
+                result = "rejected",
+                status_code = StatusCode::FORBIDDEN.as_u16(),
+                rpc_path = NS_SCANNER_PATH,
+                method = %Method::POST,
+                reason = "request_body_digest_mismatch",
+                disk = %query.disk,
+                "internode rpc request rejected"
+            );
+            return response_with_status(StatusCode::FORBIDDEN, "invalid request body digest");
+        }
+
+        let request = match rustfs_scanner::decode_remote_scanner_request(&body) {
+            Ok(request) => request,
+            Err(err) => {
+                warn!(
+                    event = EVENT_RPC_REQUEST_REJECTED,
+                    component = LOG_COMPONENT_INTERNODE_RPC,
+                    subsystem = LOG_SUBSYSTEM_NAMESPACE_SCANNER,
+                    operation = INTERNODE_OPERATION_NS_SCANNER,
+                    result = "rejected",
+                    status_code = StatusCode::BAD_REQUEST.as_u16(),
+                    rpc_path = NS_SCANNER_PATH,
+                    method = %Method::POST,
+                    reason = "request_body_decode_failed",
+                    disk = %query.disk,
+                    error = %err,
+                    "internode rpc request rejected"
+                );
+                return response_with_status(StatusCode::BAD_REQUEST, "invalid namespace scanner request");
+            }
+        };
+        if !rustfs_scanner::remote_scanner_request_matches_envelope(
+            &request,
+            query.ns_scanner_request_id,
+            query.ns_scanner_server_epoch,
+            query.ns_scanner_session_id,
+            query.ns_scanner_session_sequence,
+            query.ns_scanner_cycle,
+            query.ns_scanner_leader_epoch,
+        ) {
+            warn!(
+                event = EVENT_RPC_REQUEST_REJECTED,
+                component = LOG_COMPONENT_INTERNODE_RPC,
+                subsystem = LOG_SUBSYSTEM_NAMESPACE_SCANNER,
+                operation = INTERNODE_OPERATION_NS_SCANNER,
+                result = "rejected",
+                status_code = StatusCode::FORBIDDEN.as_u16(),
+                rpc_path = NS_SCANNER_PATH,
+                method = %Method::POST,
+                reason = "request_envelope_mismatch",
+                disk = %query.disk,
+                "internode rpc request rejected"
+            );
+            return response_with_status(StatusCode::FORBIDDEN, "namespace scanner request envelope mismatch");
+        }
+        if let Err(err) = rustfs_scanner::claim_remote_scanner_request(
+            disk.as_ref(),
+            query.ns_scanner_session_id,
+            query.ns_scanner_cycle,
+            query.ns_scanner_leader_epoch,
+            query.ns_scanner_session_sequence,
+        ) {
+            let (status, reason, message) = remote_scanner_claim_rejection(&err);
+            warn!(
+                event = EVENT_RPC_REQUEST_REJECTED,
+                component = LOG_COMPONENT_INTERNODE_RPC,
+                subsystem = LOG_SUBSYSTEM_NAMESPACE_SCANNER,
+                operation = INTERNODE_OPERATION_NS_SCANNER,
+                result = "rejected",
+                status_code = status.as_u16(),
+                rpc_path = NS_SCANNER_PATH,
+                method = %Method::POST,
+                reason,
+                disk = %query.disk,
+                error = %err,
+                "internode rpc request rejected"
+            );
+            return response_with_status(status, message);
+        }
+
+        let metrics = runtime_sources::current_internode_metrics();
+        metrics.record_incoming_request_for_operation_and_backend(
+            INTERNODE_OPERATION_NS_SCANNER,
+            INTERNODE_TRANSPORT_BACKEND_TCP_HTTP,
+        );
+        metrics.record_recv_bytes_for_operation_and_backend(
+            INTERNODE_OPERATION_NS_SCANNER,
+            INTERNODE_TRANSPORT_BACKEND_TCP_HTTP,
+            body.len(),
+        );
+
+        let log_disk = query.disk;
+        let response_body = ns_scanner_response_body(move |writer, disconnect| async move {
+            let _admission = admission;
+            let memory = writer.memory_budget();
+            rustfs_scanner::serve_remote_scanner_request_with_memory(disk, request, writer, disconnect, memory)
+                .await
+                .map_err(|err| {
+                    error!(
+                        event = EVENT_RPC_BACKGROUND_TASK_FAILED,
+                        component = LOG_COMPONENT_INTERNODE_RPC,
+                        subsystem = LOG_SUBSYSTEM_NAMESPACE_SCANNER,
+                        operation = INTERNODE_OPERATION_NS_SCANNER,
+                        result = "failed",
+                        disk = %log_disk,
+                        error = %err,
+                        "internode rpc background task failed"
+                    );
+                    io::Error::other("remote namespace scanner failed")
+                })
+        });
+
+        let mut response = Response::new(response_body);
+        response
+            .headers_mut()
+            .insert(http::header::CONTENT_TYPE, HeaderValue::from_static("application/msgpack"));
+        response
+    })
 }
 
 fn remote_scanner_claim_rejection(error: &rustfs_scanner::ScannerError) -> (StatusCode, &'static str, &'static str) {
@@ -1760,79 +1788,81 @@ where
     }
 }
 
-async fn walk_dir_response_body_with_auth<F, Fut>(
+fn walk_dir_response_body_with_auth<F, Fut>(
     propagate_completion_errors: bool,
     preflight_missing_path_error: bool,
     stream_auth: Option<StreamResponseAuthContext>,
     producer: F,
-) -> Result<Body, DiskError>
+) -> BoxFuture<'static, Result<Body, DiskError>>
 where
     F: FnOnce(BackgroundPipeWriter) -> Fut + Send + 'static,
     Fut: Future<Output = Result<(), DiskError>> + Send + 'static,
 {
-    let (reader, writer) = background_pipe(DEFAULT_READ_BUFFER_SIZE);
-    let reader = BackgroundReaderStream::with_capacity(reader, DEFAULT_READ_BUFFER_SIZE);
-    let (mut completion_tx, completion_rx) = oneshot::channel();
-    let resource_context = RemoteBackgroundIo::take_current();
-    spawn_traced(with_remote_background_io(resource_context, async move {
-        tokio::select! {
-            biased;
-            result = producer(writer) => {
-                if result.is_err() {
-                    RemoteBackgroundIo::discard_current_progress();
+    Box::pin(async move {
+        let (reader, writer) = background_pipe(DEFAULT_READ_BUFFER_SIZE);
+        let reader = BackgroundReaderStream::with_capacity(reader, DEFAULT_READ_BUFFER_SIZE);
+        let (mut completion_tx, completion_rx) = oneshot::channel();
+        let resource_context = RemoteBackgroundIo::take_current();
+        spawn_traced(with_remote_background_io(resource_context, async move {
+            tokio::select! {
+                biased;
+                result = producer(writer) => {
+                    if result.is_err() {
+                        RemoteBackgroundIo::discard_current_progress();
+                    }
+                    let _ = completion_tx.send(result);
                 }
-                let _ = completion_tx.send(result);
+                _ = completion_tx.closed() => RemoteBackgroundIo::discard_current_progress(),
             }
-            _ = completion_tx.closed() => RemoteBackgroundIo::discard_current_progress(),
-        }
-    }));
+        }));
 
-    let metrics = runtime_sources::current_internode_metrics();
-    let stream = reader.map_ok(move |bytes| {
-        metrics.record_sent_bytes_for_operation_and_backend(
-            INTERNODE_OPERATION_WALK_DIR,
-            INTERNODE_TRANSPORT_BACKEND_TCP_HTTP,
-            bytes.len(),
-        );
-        bytes
-    });
-    let mut stream = Box::pin(stream);
-    if !preflight_missing_path_error {
-        let stream = append_walk_dir_completion(stream, completion_rx, propagate_completion_errors);
-        return Ok(wrap_walk_dir_body(stream, stream_auth));
-    }
+        let metrics = runtime_sources::current_internode_metrics();
+        let stream = reader.map_ok(move |bytes| {
+            metrics.record_sent_bytes_for_operation_and_backend(
+                INTERNODE_OPERATION_WALK_DIR,
+                INTERNODE_TRANSPORT_BACKEND_TCP_HTTP,
+                bytes.len(),
+            );
+            bytes
+        });
+        let mut stream = Box::pin(stream);
+        if !preflight_missing_path_error {
+            let stream = append_walk_dir_completion(stream, completion_rx, propagate_completion_errors);
+            return Ok(wrap_walk_dir_body(stream, stream_auth));
+        }
 
-    // Keep the first chunk bounded in memory so a missing-path error can use
-    // the typed HTTP error headers before the response status is committed.
-    match stream.next().await {
-        Some(Ok(first_bytes)) => {
-            let stream = stream::once(async move { Ok(first_bytes) }).chain(stream);
-            let stream = append_walk_dir_completion(stream, completion_rx, propagate_completion_errors);
-            Ok(wrap_walk_dir_body(stream, stream_auth))
-        }
-        Some(Err(first_error)) => {
-            let stream = stream::once(async move { Err(first_error) }).chain(stream);
-            let stream = append_walk_dir_completion(stream, completion_rx, propagate_completion_errors);
-            Ok(wrap_walk_dir_body(stream, stream_auth))
-        }
-        None => match completion_rx.await {
-            Ok(Ok(())) => match stream_auth {
-                Some(auth) => {
-                    let digest: [u8; 32] = Sha256::digest([]).into();
-                    let eof = encode_stream_auth_eof_frame(auth.domain, &auth.url, &auth.method, auth.nonce, 0, 0, &digest)
-                        .map_err(DiskError::other)?;
-                    Ok(Body::from(Bytes::copy_from_slice(&eof)))
-                }
-                None => Ok(Body::empty()),
+        // Keep the first chunk bounded in memory so a missing-path error can use
+        // the typed HTTP error headers before the response status is committed.
+        match stream.next().await {
+            Some(Ok(first_bytes)) => {
+                let stream = stream::once(async move { Ok(first_bytes) }).chain(stream);
+                let stream = append_walk_dir_completion(stream, completion_rx, propagate_completion_errors);
+                Ok(wrap_walk_dir_body(stream, stream_auth))
+            }
+            Some(Err(first_error)) => {
+                let stream = stream::once(async move { Err(first_error) }).chain(stream);
+                let stream = append_walk_dir_completion(stream, completion_rx, propagate_completion_errors);
+                Ok(wrap_walk_dir_body(stream, stream_auth))
+            }
+            None => match completion_rx.await {
+                Ok(Ok(())) => match stream_auth {
+                    Some(auth) => {
+                        let digest: [u8; 32] = Sha256::digest([]).into();
+                        let eof = encode_stream_auth_eof_frame(auth.domain, &auth.url, &auth.method, auth.nonce, 0, 0, &digest)
+                            .map_err(DiskError::other)?;
+                        Ok(Body::from(Bytes::copy_from_slice(&eof)))
+                    }
+                    None => Ok(Body::empty()),
+                },
+                Ok(Err(error)) if propagate_completion_errors => match error {
+                    DiskError::FileNotFound | DiskError::VolumeNotFound => Err(error),
+                    _ => Ok(walk_dir_error_body("remote walk_dir failed")),
+                },
+                Err(_) if propagate_completion_errors => Ok(walk_dir_error_body("remote walk_dir task ended without a result")),
+                Ok(Err(_)) | Err(_) => Ok(Body::empty()),
             },
-            Ok(Err(error)) if propagate_completion_errors => match error {
-                DiskError::FileNotFound | DiskError::VolumeNotFound => Err(error),
-                _ => Ok(walk_dir_error_body("remote walk_dir failed")),
-            },
-            Err(_) if propagate_completion_errors => Ok(walk_dir_error_body("remote walk_dir task ended without a result")),
-            Ok(Err(_)) | Err(_) => Ok(Body::empty()),
-        },
-    }
+        }
+    })
 }
 
 fn walk_dir_error_body(message: &'static str) -> Body {
@@ -1941,29 +1971,31 @@ fn put_file_target_lock(disk: &DiskStore, query: &PutFileQuery) -> Arc<Mutex<()>
     PUT_FILE_TARGET_LOCKS.get_or_create(&heap_key)
 }
 
-async fn remove_put_file_staging(disk: &DiskStore, volume: &str, path: &str) -> Result<(), BoxError> {
-    disk.delete(
-        volume,
-        path,
-        DeleteOptions {
-            immediate: true,
-            ..Default::default()
-        },
-    )
-    .await
-    .map_err(Into::into)
+fn remove_put_file_staging<'a>(disk: &'a DiskStore, volume: &'a str, path: &'a str) -> BoxFuture<'a, Result<(), BoxError>> {
+    Box::pin(async move {
+        disk.delete(
+            volume,
+            path,
+            DeleteOptions {
+                immediate: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(Into::into)
+    })
 }
 
-pub(super) fn write_authenticated_put_file<S, E>(
-    disk: &DiskStore,
+pub(super) fn write_authenticated_put_file<'a, S, E>(
+    disk: &'a DiskStore,
     body: S,
-    query: &PutFileQuery,
+    query: &'a PutFileQuery,
     nonce: uuid::Uuid,
-    url: &str,
-) -> impl Future<Output = Result<u64, (&'static str, BoxError)>>
+    url: &'a str,
+) -> BoxFuture<'a, Result<u64, (&'static str, BoxError)>>
 where
-    S: futures::TryStream<Ok = Bytes, Error = E> + Unpin,
-    E: Into<BoxError>,
+    S: futures::TryStream<Ok = Bytes, Error = E> + Unpin + Send + 'a,
+    E: Into<BoxError> + 'a,
 {
     write_staged_put_file(disk, body, query, StagedWriteAuth::Signed { nonce, url })
 }
@@ -1978,252 +2010,261 @@ enum StagedWriteAuth<'a> {
     VerifiedStream,
 }
 
-async fn write_staged_put_file<S, E>(
-    disk: &DiskStore,
+fn write_staged_put_file<'a, S, E>(
+    disk: &'a DiskStore,
     body: S,
-    query: &PutFileQuery,
-    auth: StagedWriteAuth<'_>,
-) -> Result<u64, (&'static str, BoxError)>
+    query: &'a PutFileQuery,
+    auth: StagedWriteAuth<'a>,
+) -> BoxFuture<'a, Result<u64, (&'static str, BoxError)>>
 where
-    S: futures::TryStream<Ok = Bytes, Error = E> + Unpin,
-    E: Into<BoxError>,
+    S: futures::TryStream<Ok = Bytes, Error = E> + Unpin + Send + 'a,
+    E: Into<BoxError> + 'a,
 {
-    let target_lock = put_file_target_lock(disk, query);
-    let _target_guard = target_lock.lock_owned().await;
-    let staging_name = format!(".rustfs-put-{}", uuid::Uuid::new_v4());
-    let staging_path = match query.path.rsplit_once('/') {
-        Some((parent, _)) => format!("{parent}/{staging_name}"),
-        None => staging_name,
-    };
-
-    let result = async {
-        let staging_size = query.size;
-        #[cfg(feature = "internode-transport")]
-        let append_size = match auth {
-            StagedWriteAuth::VerifiedStream if query.append && query.size > 0 => Some(query.size.unsigned_abs()),
-            _ => None,
+    Box::pin(async move {
+        let target_lock = put_file_target_lock(disk, query);
+        let _target_guard = target_lock.lock_owned().await;
+        let staging_name = format!(".rustfs-put-{}", uuid::Uuid::new_v4());
+        let staging_path = match query.path.rsplit_once('/') {
+            Some((parent, _)) => format!("{parent}/{staging_name}"),
+            None => staging_name,
         };
-        // A provider's append length excludes the existing prefix. A positive total-size
-        // hint would let the local writer close before it consumes the new payload.
-        #[cfg(feature = "internode-transport")]
-        let staging_size = if append_size.is_some() { 0 } else { staging_size };
-        let mut file = disk
-            .create_file("", &query.volume, &staging_path, staging_size)
-            .await
-            .map_err(|err| ("create_staging", Box::new(err) as BoxError))?;
 
-        if query.append {
-            match disk.read_file(&query.volume, &query.path).await {
-                Ok(mut source) => {
-                    tokio::io::copy(&mut source, &mut file)
-                        .await
-                        .map_err(|err| ("copy_existing", Box::new(err) as BoxError))?;
-                }
-                Err(DiskError::FileNotFound) => {}
-                Err(err) => return Err(("read_existing", Box::new(err) as BoxError)),
-            }
-        }
-
-        let copied = match auth {
-            StagedWriteAuth::Signed { nonce, url } => {
-                write_put_file_body_chunks_to_writer(body, &mut file, query, Some(nonce), url)
-                    .await
-                    .map_err(BoxError::from)
-            }
+        let result = async {
+            let staging_size = query.size;
             #[cfg(feature = "internode-transport")]
-            StagedWriteAuth::VerifiedStream => write_verified_chunks(body, &mut file).await,
-        }
-        .map_err(|err| ("write_body", err))?;
-        let size_mismatch = put_body_size_mismatch(query, copied);
-        #[cfg(feature = "internode-transport")]
-        let size_mismatch = size_mismatch || append_size.is_some_and(|size| size != copied);
-        if size_mismatch {
-            return Err(("verify_size", Box::new(incomplete_put_file_body(query.size, copied)) as BoxError));
-        }
-        file.shutdown().await.map_err(|err| ("shutdown", Box::new(err) as BoxError))?;
-        drop(file);
+            let append_size = match auth {
+                StagedWriteAuth::VerifiedStream if query.append && query.size > 0 => Some(query.size.unsigned_abs()),
+                _ => None,
+            };
+            // A provider's append length excludes the existing prefix. A positive total-size
+            // hint would let the local writer close before it consumes the new payload.
+            #[cfg(feature = "internode-transport")]
+            let staging_size = if append_size.is_some() { 0 } else { staging_size };
+            let mut file = disk
+                .create_file("", &query.volume, &staging_path, staging_size)
+                .await
+                .map_err(|err| ("create_staging", Box::new(err) as BoxError))?;
 
-        disk.rename_file(&query.volume, &staging_path, &query.volume, &query.path)
-            .await
-            .map_err(|err| ("publish", Box::new(err) as BoxError))?;
-        Ok(copied)
-    }
-    .await;
-
-    match result {
-        Ok(copied) => Ok(copied),
-        Err((stage, primary)) => {
-            if let Err(cleanup) = remove_put_file_staging(disk, &query.volume, &staging_path).await {
-                #[cfg(feature = "internode-transport")]
-                if matches!(auth, StagedWriteAuth::VerifiedStream) {
-                    // A missing staging file is expected when creation failed. Keep the typed
-                    // primary disk error for the peer's quorum and recovery decisions.
-                    if !matches!(
-                        cleanup.downcast_ref::<DiskError>(),
-                        Some(DiskError::FileNotFound | DiskError::VolumeNotFound)
-                    ) {
-                        log_put_file_failure(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            PUT_FILE_AUTH_STREAM_PATH,
-                            "cleanup_staging",
-                            query,
-                            cleanup.as_ref(),
-                        );
+            if query.append {
+                match disk.read_file(&query.volume, &query.path).await {
+                    Ok(mut source) => {
+                        tokio::io::copy(&mut source, &mut file)
+                            .await
+                            .map_err(|err| ("copy_existing", Box::new(err) as BoxError))?;
                     }
-                    return Err((stage, primary));
+                    Err(DiskError::FileNotFound) => {}
+                    Err(err) => return Err(("read_existing", Box::new(err) as BoxError)),
                 }
-                return Err((stage, Box::new(PutFileStagingCleanupError { primary, cleanup }) as BoxError));
             }
-            Err((stage, primary))
+
+            let copied = match auth {
+                StagedWriteAuth::Signed { nonce, url } => {
+                    write_put_file_body_chunks_to_writer(body, &mut file, query, Some(nonce), url)
+                        .await
+                        .map_err(BoxError::from)
+                }
+                #[cfg(feature = "internode-transport")]
+                StagedWriteAuth::VerifiedStream => write_verified_chunks(body, &mut file).await,
+            }
+            .map_err(|err| ("write_body", err))?;
+            let size_mismatch = put_body_size_mismatch(query, copied);
+            #[cfg(feature = "internode-transport")]
+            let size_mismatch = size_mismatch || append_size.is_some_and(|size| size != copied);
+            if size_mismatch {
+                return Err(("verify_size", Box::new(incomplete_put_file_body(query.size, copied)) as BoxError));
+            }
+            file.shutdown().await.map_err(|err| ("shutdown", Box::new(err) as BoxError))?;
+            drop(file);
+
+            disk.rename_file(&query.volume, &staging_path, &query.volume, &query.path)
+                .await
+                .map_err(|err| ("publish", Box::new(err) as BoxError))?;
+            Ok(copied)
         }
-    }
+        .await;
+
+        match result {
+            Ok(copied) => Ok(copied),
+            Err((stage, primary)) => {
+                if let Err(cleanup) = remove_put_file_staging(disk, &query.volume, &staging_path).await {
+                    #[cfg(feature = "internode-transport")]
+                    if matches!(auth, StagedWriteAuth::VerifiedStream) {
+                        // A missing staging file is expected when creation failed. Keep the typed
+                        // primary disk error for the peer's quorum and recovery decisions.
+                        if !matches!(
+                            cleanup.downcast_ref::<DiskError>(),
+                            Some(DiskError::FileNotFound | DiskError::VolumeNotFound)
+                        ) {
+                            log_put_file_failure(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                PUT_FILE_AUTH_STREAM_PATH,
+                                "cleanup_staging",
+                                query,
+                                cleanup.as_ref(),
+                            );
+                        }
+                        return Err((stage, primary));
+                    }
+                    return Err((stage, Box::new(PutFileStagingCleanupError { primary, cleanup }) as BoxError));
+                }
+                Err((stage, primary))
+            }
+        }
+    })
 }
 
 #[cfg(feature = "internode-transport")]
-async fn write_verified_chunks<S, E, W>(mut body: S, writer: &mut W) -> Result<u64, BoxError>
+fn write_verified_chunks<'a, S, E, W>(body: S, writer: &'a mut W) -> BoxFuture<'a, Result<u64, BoxError>>
 where
-    S: futures::TryStream<Ok = Bytes, Error = E> + Unpin,
-    E: Into<BoxError>,
-    W: tokio::io::AsyncWrite + Unpin,
+    S: futures::TryStream<Ok = Bytes, Error = E> + Unpin + Send + 'a,
+    E: Into<BoxError> + 'a,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'a,
 {
-    // Keep the provider's registered window alive until the disk writer consumes it.
-    let mut copied = 0_u64;
-    while let Some(chunk) = body.try_next().await.map_err(Into::<BoxError>::into)? {
-        writer.write_all(&chunk).await?;
-        let count = u64::try_from(chunk.len()).map_err(io::Error::other)?;
-        copied = copied
-            .checked_add(count)
-            .ok_or_else(|| io::Error::other("stream length overflow"))?;
-    }
-    Ok(copied)
+    Box::pin(async move {
+        // Keep the provider's registered window alive until the disk writer consumes it.
+        let mut body = body;
+        let mut copied = 0_u64;
+        while let Some(chunk) = body.try_next().await.map_err(Into::<BoxError>::into)? {
+            writer.write_all(&chunk).await?;
+            let count = u64::try_from(chunk.len()).map_err(io::Error::other)?;
+            copied = copied
+                .checked_add(count)
+                .ok_or_else(|| io::Error::other("stream length overflow"))?;
+        }
+        Ok(copied)
+    })
 }
 
-async fn handle_put_file(req: Request<Incoming>, require_auth: bool) -> Response<Body> {
-    let method = req.method().clone();
-    let path = req.uri().path().to_string();
-    let url = req.uri().to_string();
-    let query = match parse_query::<PutFileQuery>(&req) {
-        Ok(query) => query,
-        Err(response) => return *response,
-    };
-    let auth_nonce = match put_file_auth_nonce(&query) {
-        Ok(nonce) => nonce,
-        Err(e) => {
+fn handle_put_file(req: Request<Incoming>, require_auth: bool) -> BoxFuture<'static, Response<Body>> {
+    Box::pin(async move {
+        let method = req.method().clone();
+        let path = req.uri().path().to_string();
+        let url = req.uri().to_string();
+        let query = match parse_query::<PutFileQuery>(&req) {
+            Ok(query) => query,
+            Err(response) => return *response,
+        };
+        let auth_nonce = match put_file_auth_nonce(&query) {
+            Ok(nonce) => nonce,
+            Err(e) => {
+                log_internode_rpc_response_failure!(
+                    StatusCode::FORBIDDEN,
+                    &path,
+                    &method,
+                    Some(INTERNODE_OPERATION_PUT_FILE_STREAM),
+                    "put_file_auth_invalid",
+                    "rejected",
+                    Some(("disk", query.disk.as_str())),
+                    Some(&e)
+                );
+                return response_with_status(StatusCode::FORBIDDEN, format!("invalid put_file auth: {e}"));
+            }
+        };
+        if require_auth && auth_nonce.is_none() {
+            return response_with_status(StatusCode::FORBIDDEN, "invalid put_file auth: put_file auth required");
+        }
+        if require_auth && !put_file_server_epoch_accepted(&query, *PUT_FILE_AUTH_STRICT) {
+            return response_with_status(StatusCode::CONFLICT, "put_file capability server epoch changed");
+        }
+        let peer_ip = req.extensions().get::<std::net::SocketAddr>().map(std::net::SocketAddr::ip);
+        if let Some(nonce) = auth_nonce
+            && let Err(e) = check_and_record_signed_rpc_nonce_for_peer(
+                req.headers(),
+                nonce,
+                &path,
+                INTERNODE_OPERATION_PUT_FILE_STREAM,
+                INTERNODE_TRANSPORT_BACKEND_TCP_HTTP,
+                peer_ip,
+            )
+        {
+            if crate::storage::storage_api::rpc_auth_is_resource_exhausted(&e) {
+                return response_with_status(StatusCode::SERVICE_UNAVAILABLE, "RPC replay admission exhausted");
+            }
             log_internode_rpc_response_failure!(
                 StatusCode::FORBIDDEN,
                 &path,
                 &method,
                 Some(INTERNODE_OPERATION_PUT_FILE_STREAM),
-                "put_file_auth_invalid",
+                "put_file_replay_rejected",
                 "rejected",
                 Some(("disk", query.disk.as_str())),
                 Some(&e)
             );
             return response_with_status(StatusCode::FORBIDDEN, format!("invalid put_file auth: {e}"));
         }
-    };
-    if require_auth && auth_nonce.is_none() {
-        return response_with_status(StatusCode::FORBIDDEN, "invalid put_file auth: put_file auth required");
-    }
-    if require_auth && !put_file_server_epoch_accepted(&query, *PUT_FILE_AUTH_STRICT) {
-        return response_with_status(StatusCode::CONFLICT, "put_file capability server epoch changed");
-    }
-    let peer_ip = req.extensions().get::<std::net::SocketAddr>().map(std::net::SocketAddr::ip);
-    if let Some(nonce) = auth_nonce
-        && let Err(e) = check_and_record_signed_rpc_nonce_for_peer(
-            req.headers(),
-            nonce,
-            &path,
-            INTERNODE_OPERATION_PUT_FILE_STREAM,
-            INTERNODE_TRANSPORT_BACKEND_TCP_HTTP,
-            peer_ip,
-        )
-    {
-        if crate::storage::storage_api::rpc_auth_is_resource_exhausted(&e) {
-            return response_with_status(StatusCode::SERVICE_UNAVAILABLE, "RPC replay admission exhausted");
+
+        let disk = match find_local_disk_by_ref_for_rpc(&query.disk).await {
+            Ok(disk) => disk,
+            Err(_) => return response_with_status(StatusCode::SERVICE_UNAVAILABLE, "background storage admission deferred"),
+        };
+        let Some(disk) = disk else {
+            log_internode_rpc_response_failure!(
+                StatusCode::BAD_REQUEST,
+                &path,
+                &method,
+                Some(INTERNODE_OPERATION_PUT_FILE_STREAM),
+                "disk_not_found",
+                "rejected",
+                Some(("disk", query.disk.as_str())),
+                None
+            );
+            return response_with_status(StatusCode::BAD_REQUEST, "disk not found");
+        };
+
+        if let Some(nonce) = auth_nonce {
+            let copied = match write_authenticated_put_file(&disk, req.into_body().into_data_stream(), &query, nonce, &url).await
+            {
+                Ok(copied) => copied,
+                Err((stage, e)) => {
+                    return put_file_failure_response(&path, stage, &query, e.as_ref());
+                }
+            };
+            record_put_file_metrics(copied);
+            return empty_ok();
         }
-        log_internode_rpc_response_failure!(
-            StatusCode::FORBIDDEN,
-            &path,
-            &method,
-            Some(INTERNODE_OPERATION_PUT_FILE_STREAM),
-            "put_file_replay_rejected",
-            "rejected",
-            Some(("disk", query.disk.as_str())),
-            Some(&e)
-        );
-        return response_with_status(StatusCode::FORBIDDEN, format!("invalid put_file auth: {e}"));
-    }
 
-    let disk = match find_local_disk_by_ref_for_rpc(&query.disk).await {
-        Ok(disk) => disk,
-        Err(_) => return response_with_status(StatusCode::SERVICE_UNAVAILABLE, "background storage admission deferred"),
-    };
-    let Some(disk) = disk else {
-        log_internode_rpc_response_failure!(
-            StatusCode::BAD_REQUEST,
-            &path,
-            &method,
-            Some(INTERNODE_OPERATION_PUT_FILE_STREAM),
-            "disk_not_found",
-            "rejected",
-            Some(("disk", query.disk.as_str())),
-            None
-        );
-        return response_with_status(StatusCode::BAD_REQUEST, "disk not found");
-    };
+        let target_lock = put_file_target_lock(&disk, &query);
+        let _target_guard = target_lock.lock_owned().await;
 
-    if let Some(nonce) = auth_nonce {
-        let copied = match write_authenticated_put_file(&disk, req.into_body().into_data_stream(), &query, nonce, &url).await {
-            Ok(copied) => copied,
-            Err((stage, e)) => {
-                return put_file_failure_response(&path, stage, &query, e.as_ref());
+        let mut file = if query.append {
+            match disk.append_file(&query.volume, &query.path).await {
+                Ok(file) => file,
+                Err(e) => {
+                    return put_file_failure_response(&path, "append", &query, &e);
+                }
+            }
+        } else {
+            match disk.create_file("", &query.volume, &query.path, query.size).await {
+                Ok(file) => file,
+                Err(e) => {
+                    return put_file_failure_response(&path, "create", &query, &e);
+                }
             }
         };
+
+        let copied =
+            match write_put_file_body_chunks_to_writer(req.into_body().into_data_stream(), &mut file, &query, auth_nonce, &url)
+                .await
+            {
+                Ok(copied) => copied,
+                Err(e) => {
+                    return put_file_failure_response(&path, "write_body", &query, &e);
+                }
+            };
+
         record_put_file_metrics(copied);
-        return empty_ok();
-    }
 
-    let target_lock = put_file_target_lock(&disk, &query);
-    let _target_guard = target_lock.lock_owned().await;
-
-    let mut file = if query.append {
-        match disk.append_file(&query.volume, &query.path).await {
-            Ok(file) => file,
-            Err(e) => {
-                return put_file_failure_response(&path, "append", &query, &e);
-            }
+        if put_body_size_mismatch(&query, copied) {
+            let err = incomplete_put_file_body(query.size, copied);
+            return put_file_failure_response(&path, "verify_size", &query, &err);
         }
-    } else {
-        match disk.create_file("", &query.volume, &query.path, query.size).await {
-            Ok(file) => file,
-            Err(e) => {
-                return put_file_failure_response(&path, "create", &query, &e);
-            }
+
+        if let Err(e) = file.flush().await {
+            return put_file_failure_response(&path, "flush", &query, &e);
         }
-    };
 
-    let copied =
-        match write_put_file_body_chunks_to_writer(req.into_body().into_data_stream(), &mut file, &query, auth_nonce, &url).await
-        {
-            Ok(copied) => copied,
-            Err(e) => {
-                return put_file_failure_response(&path, "write_body", &query, &e);
-            }
-        };
-
-    record_put_file_metrics(copied);
-
-    if put_body_size_mismatch(&query, copied) {
-        let err = incomplete_put_file_body(query.size, copied);
-        return put_file_failure_response(&path, "verify_size", &query, &err);
-    }
-
-    if let Err(e) = file.flush().await {
-        return put_file_failure_response(&path, "flush", &query, &e);
-    }
-
-    empty_ok()
+        empty_ok()
+    })
 }
 
 fn record_put_file_metrics(copied: u64) {
@@ -2275,134 +2316,139 @@ fn put_file_body_receive_error(error: impl Into<BoxError>) -> io::Error {
     io::Error::other(PutFileBodyError::Receive(error.into()))
 }
 
-async fn write_body_chunks_to_writer<S, E, W>(body: S, writer: &mut W) -> io::Result<u64>
+fn write_body_chunks_to_writer<'a, S, E, W>(body: S, writer: &'a mut W) -> BoxFuture<'a, io::Result<u64>>
 where
-    S: futures::TryStream<Ok = Bytes, Error = E> + Unpin,
-    E: Into<BoxError>,
-    W: tokio::io::AsyncWrite + Unpin,
+    S: futures::TryStream<Ok = Bytes, Error = E> + Unpin + Send + 'a,
+    E: Into<BoxError> + 'a,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'a,
 {
-    let mut body = body;
-    let mut copied = 0_u64;
-    let mut pending = BytesMut::with_capacity(DEFAULT_READ_BUFFER_SIZE);
+    Box::pin(async move {
+        let mut body = body;
+        let mut copied = 0_u64;
+        let mut pending = BytesMut::with_capacity(DEFAULT_READ_BUFFER_SIZE);
 
-    while let Some(bytes) = body.try_next().await.map_err(put_file_body_receive_error)? {
-        copied = copied.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
-        pending.extend_from_slice(&bytes);
+        while let Some(bytes) = body.try_next().await.map_err(put_file_body_receive_error)? {
+            copied = copied.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+            pending.extend_from_slice(&bytes);
 
-        if pending.len() >= DEFAULT_READ_BUFFER_SIZE {
-            writer.write_all(&pending).await?;
-            pending.clear();
+            if pending.len() >= DEFAULT_READ_BUFFER_SIZE {
+                writer.write_all(&pending).await?;
+                pending.clear();
+            }
         }
-    }
 
-    if !pending.is_empty() {
-        writer.write_all(&pending).await?;
-    }
+        if !pending.is_empty() {
+            writer.write_all(&pending).await?;
+        }
 
-    Ok(copied)
+        Ok(copied)
+    })
 }
 
-async fn write_put_file_body_chunks_to_writer<S, E, W>(
+fn write_put_file_body_chunks_to_writer<'a, S, E, W>(
     body: S,
-    writer: &mut W,
-    query: &PutFileQuery,
+    writer: &'a mut W,
+    query: &'a PutFileQuery,
     auth_nonce: Option<uuid::Uuid>,
-    url: &str,
-) -> io::Result<u64>
+    url: &'a str,
+) -> BoxFuture<'a, io::Result<u64>>
 where
-    S: futures::TryStream<Ok = Bytes, Error = E> + Unpin,
-    E: Into<BoxError>,
-    W: tokio::io::AsyncWrite + Unpin,
+    S: futures::TryStream<Ok = Bytes, Error = E> + Unpin + Send + 'a,
+    E: Into<BoxError> + 'a,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'a,
 {
-    let Some(nonce) = auth_nonce else {
-        return write_body_chunks_to_writer(body, writer).await;
-    };
+    Box::pin(async move {
+        let Some(nonce) = auth_nonce else {
+            return write_body_chunks_to_writer(body, writer).await;
+        };
 
-    let expected_size = (!query.append && query.size > 0)
-        .then(|| {
-            u64::try_from(query.size)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "put_file auth size cannot be represented"))
-        })
-        .transpose()?;
-    let mut body = body;
-    let mut remaining = expected_size;
-    let mut copied = 0_u64;
-    let mut trailer = Vec::with_capacity(PUT_FILE_AUTH_TRAILER_LEN);
-    let mut hasher = Sha256::new();
+        let expected_size = (!query.append && query.size > 0)
+            .then(|| {
+                u64::try_from(query.size)
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "put_file auth size cannot be represented"))
+            })
+            .transpose()?;
+        let mut body = body;
+        let mut remaining = expected_size;
+        let mut copied = 0_u64;
+        let mut trailer = Vec::with_capacity(PUT_FILE_AUTH_TRAILER_LEN);
+        let mut hasher = Sha256::new();
 
-    while let Some(bytes) = body.try_next().await.map_err(put_file_body_receive_error)? {
-        if let Some(remaining) = remaining.as_mut() {
-            let chunk_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-            let data_len = usize::try_from((*remaining).min(chunk_len))
-                .map_err(|_| io::Error::other("put_file body length cannot be represented"))?;
-            if data_len > 0 {
-                hasher.update(&bytes[..data_len]);
-                copied = copied
-                    .checked_add(
-                        u64::try_from(data_len).map_err(|_| io::Error::other("put_file body length cannot be represented"))?,
-                    )
-                    .ok_or_else(|| io::Error::other("put_file body length overflow"))?;
-                *remaining -=
-                    u64::try_from(data_len).map_err(|_| io::Error::other("put_file body length cannot be represented"))?;
-                writer.write_all(&bytes[..data_len]).await?;
-            }
-
-            if data_len < bytes.len() {
-                trailer.extend_from_slice(&bytes[data_len..]);
-                if trailer.len() > PUT_FILE_AUTH_TRAILER_LEN {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "put_file auth trailer has trailing data"));
-                }
-            }
-        } else {
-            let write_len = trailer
-                .len()
-                .saturating_add(bytes.len())
-                .saturating_sub(PUT_FILE_AUTH_TRAILER_LEN);
-            if write_len > 0 {
-                let buffered_write_len = write_len.min(trailer.len());
-                if buffered_write_len > 0 {
-                    writer.write_all(&trailer[..buffered_write_len]).await?;
-                    hasher.update(&trailer[..buffered_write_len]);
+        while let Some(bytes) = body.try_next().await.map_err(put_file_body_receive_error)? {
+            if let Some(remaining) = remaining.as_mut() {
+                let chunk_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                let data_len = usize::try_from((*remaining).min(chunk_len))
+                    .map_err(|_| io::Error::other("put_file body length cannot be represented"))?;
+                if data_len > 0 {
+                    hasher.update(&bytes[..data_len]);
                     copied = copied
                         .checked_add(
-                            u64::try_from(buffered_write_len)
+                            u64::try_from(data_len)
                                 .map_err(|_| io::Error::other("put_file body length cannot be represented"))?,
                         )
                         .ok_or_else(|| io::Error::other("put_file body length overflow"))?;
-                    trailer = trailer.split_off(buffered_write_len);
+                    *remaining -=
+                        u64::try_from(data_len).map_err(|_| io::Error::other("put_file body length cannot be represented"))?;
+                    writer.write_all(&bytes[..data_len]).await?;
                 }
 
-                let chunk_write_len = write_len - buffered_write_len;
-                if chunk_write_len > 0 {
-                    writer.write_all(&bytes[..chunk_write_len]).await?;
-                    hasher.update(&bytes[..chunk_write_len]);
+                if data_len < bytes.len() {
+                    trailer.extend_from_slice(&bytes[data_len..]);
+                    if trailer.len() > PUT_FILE_AUTH_TRAILER_LEN {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "put_file auth trailer has trailing data"));
+                    }
                 }
-                copied = copied
-                    .checked_add(
-                        u64::try_from(chunk_write_len)
-                            .map_err(|_| io::Error::other("put_file body length cannot be represented"))?,
-                    )
-                    .ok_or_else(|| io::Error::other("put_file body length overflow"))?;
-                trailer.extend_from_slice(&bytes[chunk_write_len..]);
             } else {
-                trailer.extend_from_slice(&bytes);
+                let write_len = trailer
+                    .len()
+                    .saturating_add(bytes.len())
+                    .saturating_sub(PUT_FILE_AUTH_TRAILER_LEN);
+                if write_len > 0 {
+                    let buffered_write_len = write_len.min(trailer.len());
+                    if buffered_write_len > 0 {
+                        writer.write_all(&trailer[..buffered_write_len]).await?;
+                        hasher.update(&trailer[..buffered_write_len]);
+                        copied = copied
+                            .checked_add(
+                                u64::try_from(buffered_write_len)
+                                    .map_err(|_| io::Error::other("put_file body length cannot be represented"))?,
+                            )
+                            .ok_or_else(|| io::Error::other("put_file body length overflow"))?;
+                        trailer = trailer.split_off(buffered_write_len);
+                    }
+
+                    let chunk_write_len = write_len - buffered_write_len;
+                    if chunk_write_len > 0 {
+                        writer.write_all(&bytes[..chunk_write_len]).await?;
+                        hasher.update(&bytes[..chunk_write_len]);
+                    }
+                    copied = copied
+                        .checked_add(
+                            u64::try_from(chunk_write_len)
+                                .map_err(|_| io::Error::other("put_file body length cannot be represented"))?,
+                        )
+                        .ok_or_else(|| io::Error::other("put_file body length overflow"))?;
+                    trailer.extend_from_slice(&bytes[chunk_write_len..]);
+                } else {
+                    trailer.extend_from_slice(&bytes);
+                }
             }
         }
-    }
 
-    if remaining.is_some_and(|remaining| remaining != 0) {
-        return Err(incomplete_put_file_body(query.size, copied));
-    }
-    if trailer.len() != PUT_FILE_AUTH_TRAILER_LEN {
-        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, PutFileBodyError::IncompleteAuthTrailer));
-    }
+        if remaining.is_some_and(|remaining| remaining != 0) {
+            return Err(incomplete_put_file_body(query.size, copied));
+        }
+        if trailer.len() != PUT_FILE_AUTH_TRAILER_LEN {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, PutFileBodyError::IncompleteAuthTrailer));
+        }
 
-    let expected = verify_put_file_auth_trailer(url, &Method::PUT, nonce, &trailer)?;
-    let actual = hex_simd::encode_to_string(hasher.finalize(), hex_simd::AsciiCase::Lower);
-    if actual != expected {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "put_file body digest mismatch"));
-    }
-    Ok(copied)
+        let expected = verify_put_file_auth_trailer(url, &Method::PUT, nonce, &trailer)?;
+        let actual = hex_simd::encode_to_string(hasher.finalize(), hex_simd::AsciiCase::Lower);
+        if actual != expected {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "put_file body digest mismatch"));
+        }
+        Ok(copied)
+    })
 }
 
 fn parse_query<T>(req: &Request<Incoming>) -> Result<T, RpcErrorResponse>

@@ -1254,39 +1254,42 @@ impl PartialEq for CatalogRetirementValidation {
 }
 impl Eq for CatalogRetirementValidation {}
 impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
-    async fn visit_vector_retirements(
-        &self,
-        resource: &CatalogResourceIdentity,
-        binding: &VectorMaintenanceBindingV1,
-        mut inspect: impl FnMut(&VectorRetirementAuthorizationV1) -> TableCatalogStoreResult<()>,
-    ) -> TableCatalogStoreResult<()> {
-        binding.validate()?;
-        let prefix = self.paths.vector_maintenance_prefix(resource)?;
-        let mut next = binding.retirement_tip.clone();
-        let mut seen = BTreeSet::new();
-        for _ in 0..binding.retirement_count {
-            let reference = next
-                .take()
-                .ok_or_else(|| maintenance_error("retirement chain ended before its declared count"))?;
-            if !seen.insert(reference.object_key.clone()) {
-                return Err(maintenance_error("cyclic retirement chain"));
+    fn visit_vector_retirements<'a>(
+        &'a self,
+        resource: &'a CatalogResourceIdentity,
+        binding: &'a VectorMaintenanceBindingV1,
+        inspect: impl FnMut(&VectorRetirementAuthorizationV1) -> TableCatalogStoreResult<()> + Send + 'a,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<()>> {
+        Box::pin(async move {
+            let mut inspect = inspect;
+            binding.validate()?;
+            let prefix = self.paths.vector_maintenance_prefix(resource)?;
+            let mut next = binding.retirement_tip.clone();
+            let mut seen = BTreeSet::new();
+            for _ in 0..binding.retirement_count {
+                let reference = next
+                    .take()
+                    .ok_or_else(|| maintenance_error("retirement chain ended before its declared count"))?;
+                if !seen.insert(reference.object_key.clone()) {
+                    return Err(maintenance_error("cyclic retirement chain"));
+                }
+                let object = self.maintenance_read_ref(&CatalogMetadataRef::try_from(&reference)?).await?;
+                let authorization = decode_vector_maintenance_record::<VectorRetirementAuthorizationV1>(&object.data)?;
+                let path = format!(
+                    "{prefix}authorizations/{}.json",
+                    table_catalog_path_hash(&authorization.retirement_id.to_string())
+                );
+                if path != reference.object_key || authorization.resource.identity()? != *resource {
+                    return Err(TableCatalogStoreError::Conflict("retirement chain identity or path mismatch".into()));
+                }
+                inspect(&authorization)?;
+                next = authorization.previous_ref;
             }
-            let object = self.maintenance_read_ref(&CatalogMetadataRef::try_from(&reference)?).await?;
-            let authorization = decode_vector_maintenance_record::<VectorRetirementAuthorizationV1>(&object.data)?;
-            let path = format!(
-                "{prefix}authorizations/{}.json",
-                table_catalog_path_hash(&authorization.retirement_id.to_string())
-            );
-            if path != reference.object_key || authorization.resource.identity()? != *resource {
-                return Err(TableCatalogStoreError::Conflict("retirement chain identity or path mismatch".into()));
+            if next.is_some() {
+                return Err(maintenance_error("retirement chain exceeds its declared count"));
             }
-            inspect(&authorization)?;
-            next = authorization.previous_ref;
-        }
-        if next.is_some() {
-            return Err(maintenance_error("retirement chain exceeds its declared count"));
-        }
-        Ok(())
+            Ok(())
+        })
     }
     pub(crate) fn validate_vector_references_with_guard<'a>(
         &'a self,

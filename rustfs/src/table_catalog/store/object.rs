@@ -682,77 +682,79 @@ where
         })
     }
 
-    async fn list_entry_page<T, P, V>(
-        &self,
-        prefix: &str,
-        entry_file: &str,
-        cursor: Option<&str>,
+    fn list_entry_page<'a, T, P, V>(
+        &'a self,
+        prefix: &'a str,
+        entry_file: &'a str,
+        cursor: Option<&'a str>,
         limit: NonZeroUsize,
         include: P,
         validate: V,
-    ) -> TableCatalogStoreResult<TableCatalogListPage<T>>
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableCatalogListPage<T>>>
     where
-        T: DeserializeOwned,
-        P: Fn(&T) -> bool,
-        V: Fn(&str, &T) -> TableCatalogStoreResult<()>,
+        T: DeserializeOwned + Send + 'a,
+        P: Fn(&T) -> bool + Send + 'a,
+        V: Fn(&str, &T) -> TableCatalogStoreResult<()> + Send + 'a,
     {
-        let cursor = catalog_list_cursor(cursor, OBJECT_CATALOG_LIST_CURSOR_PREFIX)?;
-        if cursor.is_some_and(|cursor| !cursor.starts_with(prefix)) {
-            return Err(TableCatalogStoreError::Invalid(
-                "page cursor does not match this table catalog list operation".to_string(),
-            ));
-        }
-
-        let scan_limit = NonZeroUsize::new(TABLE_CATALOG_LIST_MAX_KEYS)
-            .ok_or_else(|| TableCatalogStoreError::Internal("catalog object scan limit must be positive".to_string()))?;
-        let mut entries = Vec::with_capacity(limit.get());
-        let mut last_entry_path = None;
-
-        let page = self
-            .backend
-            .list_objects_page(self.catalog_bucket(), prefix, cursor, scan_limit)
-            .await?;
-        let last_scanned_path = page.objects.last().cloned();
-        if page.is_truncated && last_scanned_path.is_none() {
-            return Err(TableCatalogStoreError::Internal("catalog object pagination made no progress".to_string()));
-        }
-        if cursor
-            .zip(last_scanned_path.as_deref())
-            .is_some_and(|(cursor, last)| last <= cursor)
-        {
-            return Err(TableCatalogStoreError::Internal("catalog object pagination did not advance".to_string()));
-        }
-
-        for object in page.objects {
-            if !object.ends_with(entry_file) {
-                continue;
+        Box::pin(async move {
+            let cursor = catalog_list_cursor(cursor, OBJECT_CATALOG_LIST_CURSOR_PREFIX)?;
+            if cursor.is_some_and(|cursor| !cursor.starts_with(prefix)) {
+                return Err(TableCatalogStoreError::Invalid(
+                    "page cursor does not match this table catalog list operation".to_string(),
+                ));
             }
-            if entries.len() == limit.get() {
-                let last_entry_path = last_entry_path.ok_or_else(|| {
-                    TableCatalogStoreError::Internal("catalog page cursor is missing its last entry".to_string())
-                })?;
-                return Ok(TableCatalogListPage {
-                    entries,
-                    next_cursor: Some(format!("{OBJECT_CATALOG_LIST_CURSOR_PREFIX}{last_entry_path}")),
-                });
+
+            let scan_limit = NonZeroUsize::new(TABLE_CATALOG_LIST_MAX_KEYS)
+                .ok_or_else(|| TableCatalogStoreError::Internal("catalog object scan limit must be positive".to_string()))?;
+            let mut entries = Vec::with_capacity(limit.get());
+            let mut last_entry_path = None;
+
+            let page = self
+                .backend
+                .list_objects_page(self.catalog_bucket(), prefix, cursor, scan_limit)
+                .await?;
+            let last_scanned_path = page.objects.last().cloned();
+            if page.is_truncated && last_scanned_path.is_none() {
+                return Err(TableCatalogStoreError::Internal("catalog object pagination made no progress".to_string()));
             }
-            let Some((entry, _)) = self.read_entry::<T>(self.catalog_bucket(), &object).await? else {
-                continue;
+            if cursor
+                .zip(last_scanned_path.as_deref())
+                .is_some_and(|(cursor, last)| last <= cursor)
+            {
+                return Err(TableCatalogStoreError::Internal("catalog object pagination did not advance".to_string()));
+            }
+
+            for object in page.objects {
+                if !object.ends_with(entry_file) {
+                    continue;
+                }
+                if entries.len() == limit.get() {
+                    let last_entry_path = last_entry_path.ok_or_else(|| {
+                        TableCatalogStoreError::Internal("catalog page cursor is missing its last entry".to_string())
+                    })?;
+                    return Ok(TableCatalogListPage {
+                        entries,
+                        next_cursor: Some(format!("{OBJECT_CATALOG_LIST_CURSOR_PREFIX}{last_entry_path}")),
+                    });
+                }
+                let Some((entry, _)) = self.read_entry::<T>(self.catalog_bucket(), &object).await? else {
+                    continue;
+                };
+                validate(&object, &entry)?;
+                if !include(&entry) {
+                    continue;
+                }
+                last_entry_path = Some(object);
+                entries.push(entry);
+            }
+
+            let next_cursor = if page.is_truncated {
+                last_scanned_path.map(|path| format!("{OBJECT_CATALOG_LIST_CURSOR_PREFIX}{path}"))
+            } else {
+                None
             };
-            validate(&object, &entry)?;
-            if !include(&entry) {
-                continue;
-            }
-            last_entry_path = Some(object);
-            entries.push(entry);
-        }
-
-        let next_cursor = if page.is_truncated {
-            last_scanned_path.map(|path| format!("{OBJECT_CATALOG_LIST_CURSOR_PREFIX}{path}"))
-        } else {
-            None
-        };
-        Ok(TableCatalogListPage { entries, next_cursor })
+            Ok(TableCatalogListPage { entries, next_cursor })
+        })
     }
 
     fn read_active_namespace_evidence<'a>(

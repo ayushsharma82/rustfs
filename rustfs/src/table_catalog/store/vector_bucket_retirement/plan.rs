@@ -10,47 +10,49 @@ pub(super) struct ValidatedBucketCatalogRetirement {
 }
 
 impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
-    async fn flush_bucket_retirement_plan_page(
-        &self,
-        bucket: &BucketHandle,
-        page: &VectorBucketCatalogRetirementPlanPageV1,
-        fence: &TableCatalogObjectMutationFence,
-    ) -> TableCatalogStoreResult<CatalogMetadataRef> {
-        let path = self
-            .paths
-            .vector_bucket_retirement_page_path(bucket, page.retirement_id, "plan", page.page_id)?;
-        let reference = self.write_bucket_retirement_record(&path, None, page, fence).await?;
-        let progress = VectorBucketCatalogRetirementProgressPageV1 {
-            version: 1,
-            bucket: page.bucket.clone(),
-            retirement_id: page.retirement_id,
-            plan_page: (&reference).into(),
-            revision: Uuid::new_v4(),
-            previous_revision: None,
-            targets: page
-                .targets
-                .iter()
-                .enumerate()
-                .map(|(ordinal, _)| {
-                    Ok(VectorCatalogRetirementTargetProgressV1 {
-                        ordinal: u16::try_from(ordinal).map_err(|_| maintenance_error("Catalog target ordinal overflow"))?,
-                        state: VectorCatalogRetirementTargetState::Pending,
-                        dispatch_id: None,
-                        worker_instance_id: None,
-                        worker_boot_id: None,
-                        started_at: None,
-                        acknowledged_at: None,
-                        failure: None,
+    fn flush_bucket_retirement_plan_page<'a>(
+        &'a self,
+        bucket: &'a BucketHandle,
+        page: &'a VectorBucketCatalogRetirementPlanPageV1,
+        fence: &'a TableCatalogObjectMutationFence,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<CatalogMetadataRef>> {
+        Box::pin(async move {
+            let path = self
+                .paths
+                .vector_bucket_retirement_page_path(bucket, page.retirement_id, "plan", page.page_id)?;
+            let reference = self.write_bucket_retirement_record(&path, None, page, fence).await?;
+            let progress = VectorBucketCatalogRetirementProgressPageV1 {
+                version: 1,
+                bucket: page.bucket.clone(),
+                retirement_id: page.retirement_id,
+                plan_page: (&reference).into(),
+                revision: Uuid::new_v4(),
+                previous_revision: None,
+                targets: page
+                    .targets
+                    .iter()
+                    .enumerate()
+                    .map(|(ordinal, _)| {
+                        Ok(VectorCatalogRetirementTargetProgressV1 {
+                            ordinal: u16::try_from(ordinal).map_err(|_| maintenance_error("Catalog target ordinal overflow"))?,
+                            state: VectorCatalogRetirementTargetState::Pending,
+                            dispatch_id: None,
+                            worker_instance_id: None,
+                            worker_boot_id: None,
+                            started_at: None,
+                            acknowledged_at: None,
+                            failure: None,
+                        })
                     })
-                })
-                .collect::<TableCatalogStoreResult<Vec<_>>>()?,
-        };
-        let progress_path =
-            self.paths
-                .vector_bucket_retirement_page_path(bucket, page.retirement_id, "progress", page.page_id)?;
-        self.write_bucket_retirement_record(&progress_path, None, &progress, fence)
-            .await?;
-        Ok(reference)
+                    .collect::<TableCatalogStoreResult<Vec<_>>>()?,
+            };
+            let progress_path =
+                self.paths
+                    .vector_bucket_retirement_page_path(bucket, page.retirement_id, "progress", page.page_id)?;
+            self.write_bucket_retirement_record(&progress_path, None, &progress, fence)
+                .await?;
+            Ok(reference)
+        })
     }
 
     pub(super) fn prepare_bucket_retirement_plan_validated<'a>(
